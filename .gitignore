@@ -19,7 +19,6 @@ src-tauri/gen/
 dev/
 runtime/
 *.log
-
 # js deps
 node_modules/
 

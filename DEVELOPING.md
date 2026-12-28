@@ -16,11 +16,11 @@ records the confirmed stack and conventions so scaffolding can follow them.
 
 ## Requirements (expected)
 
-- Windows 11 x64 (reference machine: Ryzen 7 5800X, 16 GB RAM, RTX 3060).
+- Windows 11 x64 (other OSes are not targeted at this time).
 - Rust toolchain (stable, MSVC target) and Tauri prerequisites.
 - Node.js LTS with npm.
 - MongoDB local instance for the backend.
-- A legally obtained Fortnite 24.30 client — not distributed here.
+- A legally obtained Fortnite 24.30 build.
 
 ## Getting started
 
