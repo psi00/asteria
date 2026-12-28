@@ -1,0 +1,31 @@
+# build output
+target/
+dist/
+build/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.obj
+*.ilk
+
+# msbuild / dev scratch
+dev/
+runtime/
+*.log
+
+# js deps
+node_modules/
+package-lock.json
+
+# secrets / local config
+.env
+tokens.json
+jwt.secret
+
+# os / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
