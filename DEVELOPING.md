@@ -42,7 +42,9 @@ alternate scripts in docs; update this section in the same PR as the scaffolding
 
 ## Before opening a PR
 
-- Branch off `main` (`feat/`, `fix/`, `docs/`, `chore/` slug), one logical change per PR.
+- Open a PR for features, bugfixes, and major repo changes; trivial docs/chore commits
+  may go straight to `main`. One logical change per PR.
+- Branch names: `feat/`, `fix/`, `docs/`, `chore/` slug.
 - Commit subject <= 72 chars, imperative.
 - Run format/lint for the code you touched once tooling exists.
 - Verify offline behaviour and avoid dead toggles.
