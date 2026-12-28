@@ -10,6 +10,12 @@ Asteria is in the very early planning stages. The scope of this project can be r
 
 The Asteria launcher itself is written in Tauri and utilises several open-source projects in the backend, which are listed below.
 
+## Development
+
+Build instructions and stack notes are in [`DEVELOPING.md`](DEVELOPING.md).
+Contributions follow [`CONTRIBUTING.md`](CONTRIBUTING.md); changes are tracked in
+[`CHANGELOG.md`](CHANGELOG.md).
+
 ## License
 
 Asteria is licensed under the GPL v3.0 license. See [`LICENSE`](LICENSE) for details.

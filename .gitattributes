@@ -1,0 +1,39 @@
+# Normalise line endings to LF in the repo; Windows checkouts stay CRLF-safe.
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# VCS & lockfiles should never be renormalised.
+*.sha256 binary
+*.snap text eol=lf
+Cargo.lock text eol=lf
+package-lock.json text eol=lf
+pnpm-lock.yaml text eol=lf
+yarn.lock text eol=lf
+
+# binaries
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.gif binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.dll binary
+*.exe binary
+*.pdb binary
+*.lib binary
+*.node binary
+*.zip binary
+*.7z binary
+*.pak binary
+*.utoc binary
+*.ucas binary
+
+# docs
+*.pdf binary
+*.docx binary

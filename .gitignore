@@ -9,6 +9,11 @@ build/
 *.exp
 *.obj
 *.ilk
+*.tsbuildinfo
+.turbo/
+
+# tauri
+src-tauri/gen/
 
 # msbuild / dev scratch
 dev/
@@ -17,10 +22,15 @@ runtime/
 
 # js deps
 node_modules/
-package-lock.json
 
 # secrets / local config
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.pfx
 tokens.json
 jwt.secret
 
