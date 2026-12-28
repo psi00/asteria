@@ -12,13 +12,13 @@ The Asteria launcher itself is written in Tauri and utilises several open-source
 
 ## License
 
-Asteria is licensed under the GPL v3.0 license. See [`LICENSE`](LICENSE) for detais.
+Asteria is licensed under the GPL v3.0 license. See [`LICENSE`](LICENSE) for details.
 Upstream components and third-party notices are listed in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ## Credits
 
-- [Erbium by plooshi](https://github.com/plooshi/Erbium)
+- [Erbium by plooshi](https://githu.com/plooshi/Erbium)
 - [LawinServer by Lawin0129](https://github.com/Lawin0129/LawinServer)
 - [FortMatchmaker by Lawin0129](https://github.com/Lawin0129/FortMatchmaker)
 - [Cobalt by Milxnor](https://github.com/Milxnor/Cobalt)
