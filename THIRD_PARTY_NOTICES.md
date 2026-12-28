@@ -1,6 +1,6 @@
 # Third party notices
 
-Asteria's frontend code is distributed under the GPL-3.0 license. However, we make use of many other components made by the open source community in order to make this project a reality. Below states the core projects that make up the Asteria project and their license agreements. These licenses are also available in their respective code directories.
+Asteria's code is distributed under the GPL-3.0 license. However, we make use of many other components made by the open source community in order to make this project a reality. Below states the core projects that make up the Asteria project and their license agreements. These licenses are also available in their respective code directories.
 
 - [Erbium by plooshi](https://github.com/plooshi/Erbium) - GPL-3.0
 - [LawinServer by Lawin0129](https://github.com/Lawin0129/LawinServer) - GPL-3.0
