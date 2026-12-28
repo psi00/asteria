@@ -18,7 +18,7 @@ Upstream components and third-party notices are listed in
 
 ## Credits
 
-- [Erbium by plooshi](https://githu.com/plooshi/Erbium)
+- [Erbium by plooshi](https://github.com/plooshi/Erbium)
 - [LawinServer by Lawin0129](https://github.com/Lawin0129/LawinServer)
 - [FortMatchmaker by Lawin0129](https://github.com/Lawin0129/FortMatchmaker)
 - [Cobalt by Milxnor](https://github.com/Milxnor/Cobalt)
