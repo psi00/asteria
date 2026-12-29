@@ -28,9 +28,13 @@ client yet.
 ```powershell
 git clone https://github.com/psi00/asteria
 cd asteria
-npm run launcher:dev      # cargo run --manifest-path src-tauri/Cargo.toml
-npm run launcher:build    # cargo build --release --manifest-path src-tauri/Cargo.toml
+cargo run --manifest-path src-tauri/Cargo.toml
+cargo build --release --manifest-path src-tauri/Cargo.toml
 ```
+
+The launcher is a Tauri v2 app (`src-tauri/`, Rust) with a plain static HTML/JS
+frontend (`src/ui/`) embedded at build time; no npm bundler or JS framework. npm is
+only used by the Node backend (`src/dlls/lawinserver`) to install its dependencies.
 
 Demo flow:
 
