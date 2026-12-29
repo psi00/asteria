@@ -7,11 +7,25 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
-    <h1>Asteria backend demo</h1>
+    <h1>Asteria backend + game demo</h1>
+
+    <fieldset>
+      <legend>Paths</legend>
+      <div class="row">
+        <label>Game dir (24.30 root) <input id="gameDir" type="text" size="62" /></label>
+        <button id="saveGame">Use this dir</button>
+      </div>
+      <div id="gameStatus" class="status">-</div>
+      <div class="row">
+        <label>DLLs dir <input id="dllsDir" type="text" size="64" /></label>
+        <button id="saveDlls">Use this dir</button>
+      </div>
+      <div id="dllStatus" class="status">-</div>
+    </fieldset>
 
     <fieldset>
       <legend>Backend</legend>
-      <label>Source dir <input id="sourceDir" type="text" size="70" /></label>
+      <label>Source dir <input id="sourceDir" type="text" size="64" /></label>
       <button id="saveSource">Use this dir</button>
       <button id="setupBtn">Setup backend</button>
       <label><input id="forceInstall" type="checkbox" /> reinstall deps</label>

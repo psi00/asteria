@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod inject;
+
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
@@ -9,11 +11,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const LOG_LIMIT: usize = 1000;
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+const LOG_LIMIT: usize = 1200;
+
+const FLTOKEN: &str = "3db3ba5dcbd2e16703f3978d";
+const CALDERA: &str = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJhY2NvdW50X2lkIjoiYmU5ZGE1YzJmYmVhNDQwN2IyZjQwZWJhYWQ4NTlhZDQiLCJnZW5lcmF0ZWQiOjE2Mzg3MTcyNzgsImNhbGRlcmFHdWlkIjoiMzgxMGI4NjMtMmE2NS00NDU3LTliNTgtNGRhYjNiNDgyYTg2IiwiYWNQcm92aWRlciI6IkVhc3lBbnRpQ2hlYXQiLCJub3RlcyI6IiIsImZhbGxiYWNrIjpmYWxzZX0.VAWQB67RTxhiWOxx7DBjnzDnXyyEnX7OljJm-j2d88G_WgwQ9wrE6lwMEHZHjBd1ISJdUO1UVUqkfLdU5nofBQ";
+
+const OPTIONAL_CLIENT_DLLS: [&str; 6] = [
+    "ErbiumClient.dll",
+    "SyndicateClient.dll",
+    "SyndicatePadAssist.dll",
+    "SyndicateConsoleRecovery.dll",
+    "SyndicateMenu.dll",
+    "console.dll",
+];
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,10 +40,14 @@ struct Config {
     game_port: u16,
     users: Vec<String>,
     selected_user: String,
+    game_dir: String,
+    dlls_dir: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
+        let game_dir = default_game_dir();
+        let dlls_dir = default_dlls_dir();
         Self {
             source_dir: default_source_dir(),
             runtime_dir: default_runtime_dir(),
@@ -37,13 +56,15 @@ impl Default for Config {
             game_port: 7777,
             users: Vec::new(),
             selected_user: String::new(),
+            game_dir,
+            dlls_dir,
         }
     }
 }
 
 struct AppState {
     config: Mutex<Config>,
-    child: Mutex<Option<Child>>,
+    children: Mutex<Vec<(String, Child)>>,
     logs: Mutex<Vec<String>>,
 }
 
@@ -61,7 +82,15 @@ struct StateView {
     game_port: u16,
     users: Vec<String>,
     selected_user: String,
-    running: bool,
+    game_dir: String,
+    game_ok: bool,
+    dlls_dir: String,
+    dlls_ok: bool,
+    dlls_missing: Vec<String>,
+    backend_running: bool,
+    host_running: bool,
+    game_running: bool,
+    session_running: bool,
     port_open: bool,
     ready: bool,
     logs: Vec<String>,
@@ -72,6 +101,10 @@ fn appdata_dir() -> PathBuf {
     PathBuf::from(appdata).join("Asteria")
 }
 
+fn logs_dir() -> PathBuf {
+    appdata_dir().join("logs")
+}
+
 fn config_path() -> PathBuf {
     appdata_dir().join("config.json")
 }
@@ -80,15 +113,21 @@ fn default_runtime_dir() -> String {
     appdata_dir().join("backend").display().to_string()
 }
 
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default()
+}
+
 fn default_source_dir() -> String {
     let mut starts: Vec<PathBuf> = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         starts.push(cwd);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            starts.push(dir.to_path_buf());
-        }
+    let exe = exe_dir();
+    if !exe.as_os_str().is_empty() {
+        starts.push(exe);
     }
     for start in starts {
         let mut cur = start;
@@ -103,6 +142,88 @@ fn default_source_dir() -> String {
         }
     }
     String::new()
+}
+
+fn game_exe_in(root: &Path) -> Option<PathBuf> {
+    let exe = root
+        .join("FortniteGame")
+        .join("Binaries")
+        .join("Win64")
+        .join("FortniteClient-Win64-Shipping.exe");
+    if exe.is_file() {
+        Some(exe)
+    } else {
+        None
+    }
+}
+
+fn find_game_root(dir: &Path, depth: u32) -> Option<PathBuf> {
+    if game_exe_in(dir).is_some() {
+        return Some(dir.to_path_buf());
+    }
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        if entry.path().is_dir() {
+            if let Some(found) = find_game_root(&entry.path(), depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn default_game_dir() -> String {
+    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\James".into());
+    let games = PathBuf::from(home).join("Games");
+    for name in ["Fortnite-24.30", "windows-24.30"] {
+        if let Some(root) = find_game_root(&games.join(name), 3) {
+            return root.display().to_string();
+        }
+    }
+    String::new()
+}
+
+fn dlls_rank(dir: &Path) -> Option<usize> {
+    if !dir.is_dir() {
+        return None;
+    }
+    for required in ["Erbium.dll", "cobalt.dll"] {
+        if !dir.join(required).is_file() {
+            return None;
+        }
+    }
+    Some(OPTIONAL_CLIENT_DLLS.iter().filter(|m| dir.join(m).is_file()).count())
+}
+
+fn default_dlls_dir() -> String {
+    let mut starts = vec![exe_dir()];
+    if let Ok(cwd) = std::env::current_dir() {
+        starts.push(cwd);
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    candidates.push(appdata_dir().join("dlls"));
+    for start in starts {
+        let mut cur = start;
+        for _ in 0..6 {
+            candidates.push(cur.join("dlls"));
+            candidates.push(cur.join("runtime").join("dlls"));
+            candidates.push(cur.join("dev").join("dlls"));
+            if !cur.pop() {
+                break;
+            }
+        }
+    }
+    let mut best: Option<(PathBuf, usize)> = None;
+    for c in candidates {
+        if let Some(score) = dlls_rank(&c) {
+            if best.as_ref().map(|(_, s)| score > *s).unwrap_or(true) {
+                best = Some((c, score));
+            }
+        }
+    }
+    best.map(|(p, _)| p.display().to_string()).unwrap_or_default()
 }
 
 fn load_config() -> Config {
@@ -124,6 +245,12 @@ fn load_config() -> Config {
     }
     if cfg.game_port == 0 {
         cfg.game_port = 7777;
+    }
+    if cfg.game_dir.trim().is_empty() {
+        cfg.game_dir = default_game_dir();
+    }
+    if cfg.dlls_dir.trim().is_empty() {
+        cfg.dlls_dir = default_dlls_dir();
     }
     cfg
 }
@@ -205,30 +332,73 @@ fn find_node_exe(cfg: &Config) -> PathBuf {
     PathBuf::from("node.exe")
 }
 
-fn poll_child(state: &AppState) -> bool {
-    let mut guard = state.child.lock().unwrap();
-    let mut exited: Option<String> = None;
-    if let Some(child) = guard.as_mut() {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                exited = Some(format!("backend exited ({status})"));
-            }
-            Ok(None) => return true,
-            Err(e) => {
-                exited = Some(format!("backend status error: {e}"));
+/// Remove exited children and log their exit once.
+fn prune_children(state: &AppState) {
+    let mut exited: Vec<String> = Vec::new();
+    {
+        let mut guard = state.children.lock().unwrap();
+        let old = std::mem::take(&mut *guard);
+        let mut kept = Vec::with_capacity(old.len());
+        for (name, mut child) in old {
+            match child.try_wait() {
+                Ok(Some(status)) => exited.push(format!("{name} exited ({status})")),
+                Ok(None) => kept.push((name, child)),
+                Err(_) => kept.push((name, child)),
             }
         }
+        *guard = kept;
     }
-    if let Some(msg) = exited {
-        *guard = None;
-        drop(guard);
+    for msg in exited {
         log_line(state, msg);
     }
-    false
+}
+
+fn child_running(state: &AppState, name: &str) -> bool {
+    state
+        .children
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(n, _)| n == name)
+}
+
+fn kill_named(state: &AppState, name: &str) {
+    let mut killed = 0;
+    {
+        let mut guard = state.children.lock().unwrap();
+        let old = std::mem::take(&mut *guard);
+        let mut kept = Vec::new();
+        for (n, mut child) in old {
+            if n == name {
+                let _ = child.kill();
+                let _ = child.wait();
+                killed += 1;
+            } else {
+                kept.push((n, child));
+            }
+        }
+        *guard = kept;
+    }
+    if killed > 0 {
+        log_line(state, format!("stopped {name}"));
+    }
+}
+
+fn stop_all_children(state: &AppState) {
+    let old = {
+        let mut guard = state.children.lock().unwrap();
+        std::mem::take(&mut *guard)
+    };
+    for (name, mut child) in old.into_iter().rev() {
+        let pid = child.id();
+        let _ = child.kill();
+        let _ = child.wait();
+        log_line(state, format!("stopped {name} (pid {pid})"));
+    }
 }
 
 fn build_state(state: &AppState) -> StateView {
-    poll_child(state);
+    prune_children(state);
     let cfg = state.config.lock().unwrap().clone();
     let src = PathBuf::from(cfg.source_dir.trim());
     let rt = PathBuf::from(cfg.runtime_dir.trim());
@@ -236,9 +406,26 @@ fn build_state(state: &AppState) -> StateView {
     let runtime_ok = rt.join("index.js").is_file() && rt.join("package.json").is_file();
     let deps_installed = rt.join("node_modules").join("express").is_dir();
     let configured = rt.join("Config").join("config.ini").is_file();
-    let running = state.child.lock().unwrap().is_some();
+    let backend_running = child_running(state, "backend");
+    let host_running = child_running(state, "host");
+    let game_running = child_running(state, "game");
+    let session_running = backend_running || host_running || game_running;
     let port_open = tcp_port_open(cfg.port);
     let ready = port_open && http_ok(cfg.port);
+    let game_ok = !cfg.game_dir.trim().is_empty()
+        && game_exe_in(Path::new(cfg.game_dir.trim())).is_some();
+    let dll_dir = PathBuf::from(cfg.dlls_dir.trim());
+    let mut dlls_missing = Vec::new();
+    if cfg.dlls_dir.trim().is_empty() || !dll_dir.is_dir() {
+        dlls_missing.push("dlls dir".to_string());
+    } else {
+        for m in ["Erbium.dll", "cobalt.dll"] {
+            if !dll_dir.join(m).is_file() {
+                dlls_missing.push(m.to_string());
+            }
+        }
+    }
+    let dlls_ok = dlls_missing.is_empty();
     let logs = state.logs.lock().unwrap().clone();
     let node_exe = find_node_exe(&cfg).display().to_string();
     StateView {
@@ -254,7 +441,15 @@ fn build_state(state: &AppState) -> StateView {
         game_port: cfg.game_port,
         users: cfg.users,
         selected_user: cfg.selected_user,
-        running,
+        game_dir: cfg.game_dir,
+        game_ok,
+        dlls_dir: cfg.dlls_dir,
+        dlls_ok,
+        dlls_missing,
+        backend_running,
+        host_running,
+        game_running,
+        session_running,
         port_open,
         ready,
         logs,
@@ -473,7 +668,8 @@ fn apply_user_config_if_ready(state: &AppState, cfg: &Config) {
 }
 
 fn start_backend(app: &AppHandle, state: &AppState, cfg: &Config) -> Result<(), String> {
-    if poll_child(state) {
+    prune_children(state);
+    if child_running(state, "backend") {
         return Err("backend is already running".into());
     }
     if tcp_port_open(cfg.port) {
@@ -539,11 +735,12 @@ fn start_backend(app: &AppHandle, state: &AppState, cfg: &Config) -> Result<(), 
         });
     }
 
-    *state.child.lock().unwrap() = Some(child);
+    state.children.lock().unwrap().push(("backend".into(), child));
 
     let deadline = Instant::now() + Duration::from_secs(25);
     while Instant::now() < deadline {
-        if !poll_child(state) {
+        prune_children(state);
+        if !child_running(state, "backend") {
             return Err("backend exited before it was ready (see log)".into());
         }
         if tcp_port_open(cfg.port) && http_ok(cfg.port) {
@@ -558,31 +755,568 @@ fn start_backend(app: &AppHandle, state: &AppState, cfg: &Config) -> Result<(), 
         }
         thread::sleep(Duration::from_millis(200));
     }
-    let _ = stop_backend(state);
+    kill_named(state, "backend");
     Err(format!(
         "backend did not start listening on port {} within 25s",
         cfg.port
     ))
 }
 
-fn stop_backend(state: &AppState) -> Result<(), String> {
-    let child = state.child.lock().unwrap().take();
-    if let Some(mut child) = child {
-        let pid = child.id();
-        match child.kill() {
-            Ok(()) => {
-                let _ = child.wait();
-                log_line(state, format!("backend stopped (pid {pid})"));
-            }
-            Err(e) => {
-                log_line(state, format!("failed to stop backend pid {pid}: {e}"));
-                return Err(format!("failed to stop backend: {e}"));
+fn random_hex(len: usize) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut out = format!("{nanos:032x}");
+    while out.len() < len {
+        out.push_str(&format!("{:08x}", std::process::id()));
+    }
+    out.truncate(len);
+    out
+}
+
+fn spawn_child(
+    state: &AppState,
+    app: &AppHandle,
+    name: &str,
+    cmd: &mut Command,
+    suspended: bool,
+    log_path: Option<&Path>,
+) -> Result<u32, String> {
+    let out_path = log_path
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| logs_dir().join(format!("{name}-stdout.log")));
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let (out, err) = match fs::File::create(&out_path) {
+        Ok(a) => match a.try_clone() {
+            Ok(b) => (Stdio::from(a), Stdio::from(b)),
+            Err(_) => (Stdio::from(a), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+    cmd.creation_flags(CREATE_NO_WINDOW | if suspended { CREATE_SUSPENDED } else { 0 })
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .stdout(out)
+        .stderr(err)
+        .stdin(Stdio::null());
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start {name}: {e}"))?;
+    let pid = child.id();
+    log_line(app.state::<AppState>().inner(), format!("started {name} (pid {pid})"));
+    state.children.lock().unwrap().push((name.to_string(), child));
+    Ok(pid)
+}
+
+fn read_log_text(path: &Path) -> String {
+    let Ok(meta) = fs::metadata(path) else {
+        return String::new();
+    };
+    let len = meta.len();
+    const HEAD: u64 = 512 * 1024;
+    const TAIL: u64 = 4 * 1024 * 1024;
+    if len <= HEAD + TAIL {
+        return fs::read(path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+    }
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = fs::File::open(path) else {
+        return String::new();
+    };
+    let mut head = vec![0u8; HEAD as usize];
+    let n = f.read(&mut head).unwrap_or(0);
+    let mut tail = vec![0u8; TAIL as usize];
+    let _ = f.seek(SeekFrom::Start(len - TAIL));
+    let m = f.read(&mut tail).unwrap_or(0);
+    format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&head[..n]),
+        String::from_utf8_lossy(&tail[..m])
+    )
+}
+
+fn find_log(requested: &Path, started_unix: u64, marker: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join("FortniteGame").join("Saved").join("Logs");
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("FortniteGame") && name.ends_with(".log") && !name.contains("-backup-") {
+                    candidates.push(e.path());
+                }
             }
         }
-    } else {
-        log_line(state, "backend is not running");
     }
+    candidates.push(requested.to_path_buf());
+    for c in candidates {
+        let Ok(meta) = fs::metadata(&c) else { continue };
+        if meta.len() == 0 {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else { continue };
+        let m = mtime.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        if m + 2 < started_unix {
+            continue;
+        }
+        let text = read_log_text(&c);
+        if text.contains(marker) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn frame_of(line: &str) -> Option<u32> {
+    let a = line.find("][")?;
+    let rest = &line[a + 2..];
+    let b = rest.find(']')?;
+    rest[..b].trim().parse().ok()
+}
+
+fn normalize_game_dir(input: &str) -> Result<PathBuf, String> {
+    let raw = input.trim();
+    if raw.is_empty() {
+        return Err("game directory is empty".into());
+    }
+    let p = PathBuf::from(raw);
+    let mut cur = Some(p.as_path());
+    while let Some(c) = cur {
+        if game_exe_in(c).is_some() {
+            return Ok(c.to_path_buf());
+        }
+        cur = c.parent();
+    }
+    Err(format!(
+        "no FortniteGame/Binaries/Win64/FortniteClient-Win64-Shipping.exe found at or above {raw}"
+    ))
+}
+
+fn resolve_game_exe(cfg: &Config) -> Result<PathBuf, String> {
+    if cfg.game_dir.trim().is_empty() {
+        return Err("game directory not set; set the 24.30 build folder in the Paths section".into());
+    }
+    game_exe_in(Path::new(cfg.game_dir.trim()))
+        .ok_or_else(|| format!("game exe not found under {}", cfg.game_dir))
+}
+
+fn resolve_dlls_dir(cfg: &Config) -> Result<PathBuf, String> {
+    let dir = PathBuf::from(cfg.dlls_dir.trim());
+    if cfg.dlls_dir.trim().is_empty() || !dir.is_dir() {
+        return Err("dlls directory not set or missing; set it in the Paths section".into());
+    }
+    let missing: Vec<&str> = ["Erbium.dll", "cobalt.dll"]
+        .into_iter()
+        .filter(|m| !dir.join(m).is_file())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "missing required DLL(s) in {}: {}",
+            dir.display(),
+            missing.join(", ")
+        ));
+    }
+    Ok(dir)
+}
+
+fn launch_session(
+    app: &AppHandle,
+    state: &AppState,
+    cfg: &Config,
+    game_exe: &Path,
+    dlls: &Path,
+) -> Result<(), String> {
+    let stamp = format!(
+        "{}-{}",
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+        random_hex(8)
+    );
+    let log_dir = logs_dir().join(&stamp);
+    fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
+    let host_log = log_dir.join("host.log");
+    let client_log = log_dir.join("client.log");
+    let server_dir = PathBuf::from(&cfg.runtime_dir).join("Server");
+    let users_dir = PathBuf::from(&cfg.runtime_dir).join("UserData");
+    let _ = fs::create_dir_all(&server_dir);
+    let _ = fs::create_dir_all(&users_dir);
+    let _ = fs::remove_file(server_dir.join("ready.pid"));
+
+    let common = [
+        "-epicapp=Fortnite".to_string(),
+        "-epicenv=Prod".into(),
+        "-epiclocale=en-us".into(),
+        "-epicportal".into(),
+    ];
+    let eac = [
+        "-nobe".to_string(),
+        "-fromfl=eac".into(),
+        format!("-fltoken={FLTOKEN}"),
+        format!("-caldera={CALDERA}"),
+    ];
+
+    // Stub Epic launcher/EAC companion processes, kept suspended (frozen) like the
+    // reference launcher does so the client does not exit its AppES check.
+    if let Some(bin_dir) = game_exe.parent() {
+        for (name, file) in [
+            ("launcher-stub", "FortniteLauncher.exe"),
+            ("eac-stub", "FortniteClient-Win64-Shipping_EAC.exe"),
+        ] {
+            let stub = bin_dir.join(file);
+            if stub.exists() {
+                let mut cmd = Command::new(&stub);
+                cmd.args(&eac);
+                if let Err(e) = spawn_child(
+                    state,
+                    app,
+                    name,
+                    &mut cmd,
+                    true,
+                    Some(&log_dir.join(format!("{name}.log"))),
+                ) {
+                    log_line(state, format!("game: {name} failed: {e}"));
+                }
+            } else {
+                log_line(state, format!("game: {file} not found; skipping companion stub"));
+            }
+        }
+    }
+
+    // Headless Erbium host.
+    let run_id = random_hex(32);
+    let mut host = Command::new(game_exe);
+    host.args(&common)
+        .args([
+            "-nullrhi",
+            "-nosound",
+            "-nosplash",
+            "-NoMovie",
+            "-FORCELOGFLUSH",
+            "-nothreadtimeout",
+            "-NoHangDetection",
+            "-ini:Engine:[Core.System]:HangDuration=0",
+            "-LogCmds=LogAbilitySystem off, LogGameStats off, LogFortCustomization off, LogSkeletalMesh off, LogLevelActorContainer off",
+        ])
+        .args(&eac)
+        .args([
+            "-SyndicateDifficulty=medium",
+            "-SyndicateBotsMin=99",
+            "-SyndicateBotsMax=99",
+        ])
+        .arg(format!("-abslog={}", host_log.display()))
+        .arg(format!("-AsteriaHostRun={run_id}"))
+        .arg(format!("-SyndicateServerRun={run_id}"))
+        .arg(format!("-UserDir={}", users_dir.display()))
+        .env("TILTED_PLAYLIST", "solo")
+        .env("TILTED_BOT_COUNT", "99")
+        .env("TILTED_BOT_SKILL", "medium")
+        .env("TILTED_SERVER_READY_FILE", server_dir.join("ready.pid"))
+        .env("TILTED_SERVER_LOG", server_dir.join("stdout.log"))
+        .env("TILTED_TICK_RATE", "30")
+        .env("TILTED_SERVER_PORT", cfg.game_port.to_string())
+        .env("SYNDICATE_SERVER_RUNTIME", &cfg.runtime_dir)
+        .env("SYNDICATE_LOCKER_DIR", server_dir.join("locker"));
+    let host_started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let host_pid = spawn_child(
+        state,
+        app,
+        "host",
+        &mut host,
+        true,
+        Some(&log_dir.join("host-stdout.log")),
+    )?;
+    inject::hide_windows_thread(host_pid, false);
+    if !inject::resume_process(host_pid) {
+        stop_all_children(state);
+        return Err("host resume failed".into());
+    }
+    let host_app = app.clone();
+    let host_dlls = dlls.to_path_buf();
+    let host_cfg = cfg.clone();
+    let host_log_clone = host_log.clone();
+    let host_marker = format!("-AsteriaHostRun={run_id}");
+    let host_log_dir = log_dir.clone();
+    thread::spawn(move || {
+        host_pipeline(
+            host_app,
+            host_pid,
+            host_started,
+            host_log_clone,
+            host_marker,
+            host_dlls,
+            host_cfg,
+            host_log_dir,
+        );
+    });
+
+    // Player client with Cobalt injected while still suspended.
+    let code = "local";
+    let mut client = Command::new(game_exe);
+    client
+        .args(&common)
+        .args([
+            "-game",
+            "-AUTH_TYPE=exchangecode",
+            "-AUTH_LOGIN=unused",
+            &format!("-AUTH_PASSWORD={code}"),
+            "-skippatchcheck",
+            "-USEALLAVAILABLECORES",
+            "-nosplash",
+        ])
+        .args(&eac)
+        .arg(format!("-abslog={}", client_log.display()))
+        .arg(format!("-UserDir={}", users_dir.display()));
+    let client_started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let client_pid = spawn_child(
+        state,
+        app,
+        "game",
+        &mut client,
+        true,
+        Some(&log_dir.join("game-stdout.log")),
+    )?;
+
+    log_line(state, "game: loading cobalt.dll");
+    if let Err(e) = inject::inject_suspended(
+        client_pid,
+        &dlls.join("cobalt.dll"),
+        Duration::from_secs(30),
+        &|m| log_line(app.state::<AppState>().inner(), format!("game: {m}")),
+    ) {
+        stop_all_children(state);
+        return Err(format!("game cobalt.dll: {e}"));
+    }
+    if !inject::resume_process(client_pid) {
+        stop_all_children(state);
+        return Err("game resume failed".into());
+    }
+    inject::hide_windows_thread(client_pid, true);
+
+    let client_app = app.clone();
+    let client_dlls = dlls.to_path_buf();
+    let client_cfg = cfg.clone();
+    let client_log_clone = client_log.clone();
+    thread::spawn(move || {
+        client_pipeline(
+            client_app,
+            client_pid,
+            client_started,
+            client_log_clone,
+            client_dlls,
+            client_cfg,
+            log_dir,
+        );
+    });
+
+    log_line(state, "game: session launched");
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn host_pipeline(
+    app: AppHandle,
+    host_pid: u32,
+    started_unix: u64,
+    requested_log: PathBuf,
+    marker: String,
+    dlls: PathBuf,
+    cfg: Config,
+    log_dir: PathBuf,
+) {
+    let state = app.state::<AppState>();
+    const FRONTEND: &str = "Bringing World /Game/Maps/Frontend.Frontend up for play";
+    let start = Instant::now();
+    let mut host_log: Option<PathBuf> = None;
+    let mut frontend_seen = false;
+    while start.elapsed() < Duration::from_secs(300) {
+        if !inject::process_alive(host_pid) {
+            log_line(&state, "host: exited before frontend loaded");
+            kill_named(&state, "host");
+            return;
+        }
+        if host_log.is_none() {
+            host_log = find_log(&requested_log, started_unix, &marker);
+        }
+        if let Some(p) = &host_log {
+            if read_log_text(p).contains(FRONTEND) {
+                frontend_seen = true;
+                break;
+            }
+        } else if start.elapsed() > Duration::from_secs(60) {
+            log_line(&state, "host: log not readable after 60s; loading Erbium on the timer");
+            break;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+
+    if frontend_seen {
+        log_line(&state, "host: frontend loaded");
+        let settle = Instant::now();
+        let mut last_streaming = usize::MAX;
+        let mut quiet_since = Instant::now();
+        loop {
+            if !inject::process_alive(host_pid) {
+                log_line(&state, "host: exited while settling before Erbium");
+                kill_named(&state, "host");
+                return;
+            }
+            let text = host_log.as_ref().map(|p| read_log_text(p)).unwrap_or_default();
+            let from = text.rfind(FRONTEND).unwrap_or(0);
+            let after = &text[from..];
+            let streaming = after.matches("LogStreaming").count()
+                + after.matches("ActivateLevel ").count()
+                + after.matches("LogLevel:").count();
+            if streaming != last_streaming {
+                last_streaming = streaming;
+                quiet_since = Instant::now();
+            }
+            let ticking = after.lines().any(|l| frame_of(l).map(|n| n > 0).unwrap_or(false));
+            if (quiet_since.elapsed() >= Duration::from_secs(3) || settle.elapsed() >= Duration::from_secs(45))
+                && ticking
+            {
+                log_line(
+                    &state,
+                    format!("host: lobby settled after {:.1}s", settle.elapsed().as_secs_f64()),
+                );
+                break;
+            }
+            if settle.elapsed() >= Duration::from_secs(120) {
+                log_line(&state, "host: still busy after 120s; loading Erbium anyway");
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    } else {
+        log_line(&state, "host: frontend marker not seen; loading Erbium anyway");
+        thread::sleep(Duration::from_millis(2000));
+    }
+
+    log_line(&state, "host: loading Erbium.dll");
+    if let Err(e) = inject::inject(
+        host_pid,
+        &dlls.join("Erbium.dll"),
+        Duration::from_secs(30),
+        &|m| log_line(&state, format!("host: {m}")),
+    ) {
+        log_line(&state, format!("host Erbium.dll failed: {e}"));
+        kill_named(&state, "host");
+        return;
+    }
+    log_line(&state, "host: Erbium loaded; waiting for game port");
+
+    let ready_file = PathBuf::from(&cfg.runtime_dir).join("Server").join("ready.pid");
+    let island = Instant::now();
+    loop {
+        if !inject::process_alive(host_pid) {
+            log_line(&state, "host: exited while loading the island");
+            kill_named(&state, "host");
+            return;
+        }
+        let ready_by_file = fs::read_to_string(&ready_file)
+            .ok()
+            .map(|t| t.trim() == host_pid.to_string())
+            .unwrap_or(false);
+        if tcp_port_open(cfg.game_port) || ready_by_file {
+            log_line(
+                &state,
+                format!(
+                    "host: ready on 127.0.0.1:{} after {:.1}s",
+                    cfg.game_port,
+                    island.elapsed().as_secs_f64()
+                ),
+            );
+            log_line(&state, format!("logs: {}", log_dir.display()));
+            return;
+        }
+        if island.elapsed() > Duration::from_secs(300) {
+            log_line(&state, "host: did not open the game port within 300s");
+            kill_named(&state, "host");
+            return;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn client_pipeline(
+    app: AppHandle,
+    client_pid: u32,
+    started_unix: u64,
+    requested_log: PathBuf,
+    dlls: PathBuf,
+    _cfg: Config,
+    log_dir: PathBuf,
+) {
+    let state = app.state::<AppState>();
+    let start = Instant::now();
+    let mut log_path: Option<PathBuf> = None;
+    let mut ready = false;
+    while start.elapsed() < Duration::from_secs(150) {
+        if !inject::process_alive(client_pid) {
+            log_line(&state, "game: exited during startup");
+            if !state.children.lock().unwrap().is_empty() {
+                stop_all_children(&state);
+            }
+            return;
+        }
+        if log_path.is_none() {
+            log_path = find_log(&requested_log, started_unix, " -game ");
+        }
+        if let Some(p) = &log_path {
+            let text = read_log_text(p);
+            if text.contains("(Engine Initialization) Total time:")
+                && text
+                    .split('\n')
+                    .any(|l| l.contains("[UOnlineAccountCommon::ContinueLoggingIn]") && l.contains("(Completed)"))
+            {
+                ready = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    if ready {
+        log_line(&state, "game: local login complete");
+    } else {
+        log_line(&state, "game: login wait timed out; loading late DLLs anyway");
+    }
+
+    for module in OPTIONAL_CLIENT_DLLS {
+        let path = dlls.join(module);
+        if path.is_file() && inject::process_alive(client_pid) {
+            log_line(&state, format!("game: loading {module}"));
+            if let Err(e) = inject::inject(
+                client_pid,
+                &path,
+                Duration::from_secs(30),
+                &|m| log_line(&state, format!("game: {m}")),
+            ) {
+                log_line(&state, format!("game: {module} failed: {e}"));
+            }
+        }
+    }
+    log_line(&state, format!("logs: {}", log_dir.display()));
+
+    while inject::process_alive(client_pid) {
+        thread::sleep(Duration::from_millis(500));
+    }
+    let still_have_children = !state.children.lock().unwrap().is_empty();
+    if still_have_children {
+        log_line(&state, "game: closed; stopping all services");
+        stop_all_children(&state);
+    }
 }
 
 fn validate_username(name: &str) -> Result<String, String> {
@@ -622,6 +1356,36 @@ fn set_source_dir(app: AppHandle, path: String) -> Result<StateView, String> {
         save_config(&cfg)?;
     }
     log_line(&state, format!("backend source set to {trimmed}"));
+    Ok(build_state(&state))
+}
+
+#[tauri::command]
+fn set_game_dir(app: AppHandle, path: String) -> Result<StateView, String> {
+    let state = app.state::<AppState>();
+    let root = normalize_game_dir(&path)?;
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.game_dir = root.display().to_string();
+        save_config(&cfg)?;
+    }
+    log_line(&state, format!("game dir set to {}", root.display()));
+    Ok(build_state(&state))
+}
+
+#[tauri::command]
+fn set_dlls_dir(app: AppHandle, path: String) -> Result<StateView, String> {
+    let state = app.state::<AppState>();
+    let trimmed = path.trim().to_string();
+    let p = PathBuf::from(&trimmed);
+    if !p.is_dir() {
+        return Err(format!("{} is not a directory", p.display()));
+    }
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.dlls_dir = trimmed.clone();
+        save_config(&cfg)?;
+    }
+    log_line(&state, format!("dlls dir set to {trimmed}"));
     Ok(build_state(&state))
 }
 
@@ -707,8 +1471,22 @@ async fn play(app: AppHandle) -> Result<StateView, String> {
         if cfg.selected_user.trim().is_empty() {
             return Err("create or select a user first".to_string());
         }
+        prune_children(&state);
+        if !state.children.lock().unwrap().is_empty() {
+            return Err("a session is already running; press Stop first".to_string());
+        }
+        let game_exe = resolve_game_exe(&cfg)?;
+        let dlls = resolve_dlls_dir(&cfg)?;
         prepare_backend(&state, &cfg, false)?;
-        start_backend(&app2, &state, &cfg)
+        if tcp_port_open(cfg.port) {
+            return Err(format!(
+                "port {} is already in use; stop the other backend first",
+                cfg.port
+            ));
+        }
+        start_backend(&app2, &state, &cfg)?;
+        launch_session(&app2, &state, &cfg, &game_exe, &dlls)?;
+        Ok(())
     })
     .await
     .map_err(|e| format!("task failed: {e}"))?;
@@ -725,20 +1503,21 @@ async fn stop(app: AppHandle) -> Result<StateView, String> {
     let app2 = app.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
         let state = app2.state::<AppState>();
-        stop_backend(&state)
+        log_line(&state, "stopping all services...");
+        stop_all_children(&state);
     })
     .await
     .map_err(|e| format!("task failed: {e}"))?;
-    if let Err(e) = res {
-        let state = app.state::<AppState>();
-        log_line(&state, format!("stop failed: {e}"));
-        return Err(e);
-    }
+    let _ = res;
     Ok(build_state(&app.state::<AppState>()))
 }
 
-fn terminate_child(state: &AppState) {
-    if let Some(mut child) = state.child.lock().unwrap().take() {
+fn terminate_children(state: &AppState) {
+    let old = {
+        let mut guard = state.children.lock().unwrap();
+        std::mem::take(&mut *guard)
+    };
+    for (_, mut child) in old {
         let _ = child.kill();
         let _ = child.wait();
     }
@@ -764,7 +1543,7 @@ mod tests {
 fn main() {
     let state = AppState {
         config: Mutex::new(load_config()),
-        child: Mutex::new(None),
+        children: Mutex::new(Vec::new()),
         logs: Mutex::new(Vec::new()),
     };
     let app = tauri::Builder::default()
@@ -772,6 +1551,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_state,
             set_source_dir,
+            set_game_dir,
+            set_dlls_dir,
             create_user,
             select_user,
             delete_user,
@@ -784,7 +1565,7 @@ fn main() {
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
             let state = handle.state::<AppState>();
-            terminate_child(&state);
+            terminate_children(&state);
         }
     });
 }
