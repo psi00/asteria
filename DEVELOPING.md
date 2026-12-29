@@ -1,8 +1,9 @@
 # Developing Asteria
 
-Asteria is in early planning. No application code has landed yet, so build and run
-instructions are placeholders until the launcher/backend scaffolding merges. This file
-records the confirmed stack and conventions so scaffolding can follow them.
+Asteria is in early development. The current launcher is a small Tauri demo UI
+(`src-tauri/` + `src/ui/`) that manages local users, sets up the vendored LawinServer
+backend (`src/dlls/lawinserver/`) and starts/stops it. It does not launch the game
+client yet.
 
 ## Stack
 
@@ -27,10 +28,21 @@ records the confirmed stack and conventions so scaffolding can follow them.
 ```powershell
 git clone https://github.com/psi00/asteria
 cd asteria
+npm run launcher:dev      # cargo run --manifest-path src-tauri/Cargo.toml
+npm run launcher:build    # cargo build --release --manifest-path src-tauri/Cargo.toml
 ```
 
-Build/dev commands will be added when `package.json` and `src-tauri/` land. Do not invent
-alternate scripts in docs; update this section in the same PR as the scaffolding.
+Demo flow:
+
+1. Confirm the backend source dir points at `src/dlls/lawinserver` (auto-detected).
+2. Create a user.
+3. Click **Setup backend** (copies the backend to `%APPDATA%\Asteria\backend`, installs
+   npm dependencies and writes `Config/config.ini` with the selected display name).
+4. Click **Play** to start LawinServer on `127.0.0.1:3551` (its built-in XMPP/matchmaker
+   listens on port 80). **Stop** kills the process.
+
+The demo stores its config in `%APPDATA%\Asteria\config.json`. Frontend changes require
+a rebuild because the UI is embedded at compile time.
 
 ## Repository notes
 

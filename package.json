@@ -6,7 +6,9 @@
   "license": "GPL-3.0-only",
   "scripts": {
     "prepare": "husky",
-    "commitlint": "commitlint --edit"
+    "commitlint": "commitlint --edit",
+    "launcher:dev": "cargo run --manifest-path src-tauri/Cargo.toml",
+    "launcher:build": "cargo build --release --manifest-path src-tauri/Cargo.toml"
   },
   "devDependencies": {
     "@commitlint/cli": "^21.3.0",

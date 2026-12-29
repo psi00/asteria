@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Asteria (backend demo)</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <h1>Asteria backend demo</h1>
+
+    <fieldset>
+      <legend>Backend</legend>
+      <label>Source dir <input id="sourceDir" type="text" size="70" /></label>
+      <button id="saveSource">Use this dir</button>
+      <button id="setupBtn">Setup backend</button>
+      <label><input id="forceInstall" type="checkbox" /> reinstall deps</label>
+      <div id="backendStatus" class="status">-</div>
+      <div class="hint">Runtime copy: <span id="runtimeDir"></span></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>User</legend>
+      <input id="userName" type="text" placeholder="username" maxlength="24" />
+      <button id="createUser">Create user</button>
+      <ul id="userList"></ul>
+      <div class="hint">Selected user: <span id="selectedUser">none</span></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Play</legend>
+      <button id="playBtn" class="play">Play</button>
+      <button id="stopBtn">Stop</button>
+      <div id="playStatus" class="status">-</div>
+    </fieldset>
+
+    <div id="error" class="error"></div>
+    <pre id="log"></pre>
+
+    <script src="app.js"></script>
+  </body>
+</html>
