@@ -1036,6 +1036,16 @@ fn launch_session(
         Some(&log_dir.join("host-stdout.log")),
     )?;
     inject::hide_windows_thread(host_pid, false);
+    log_line(state, "host: loading cobalt.dll");
+    if let Err(e) = inject::inject_suspended(
+        host_pid,
+        &dlls.join("cobalt.dll"),
+        Duration::from_secs(30),
+        &|m| log_line(app.state::<AppState>().inner(), format!("host: {m}")),
+    ) {
+        stop_all_children(state);
+        return Err(format!("host cobalt.dll: {e}"));
+    }
     if !inject::resume_process(host_pid) {
         stop_all_children(state);
         return Err("host resume failed".into());
@@ -1219,17 +1229,29 @@ fn host_pipeline(
 
     let ready_file = PathBuf::from(&cfg.runtime_dir).join("Server").join("ready.pid");
     let island = Instant::now();
+    let mut host_log_path = host_log;
     loop {
         if !inject::process_alive(host_pid) {
             log_line(&state, "host: exited while loading the island");
             kill_named(&state, "host");
             return;
         }
+        if host_log_path.is_none() {
+            host_log_path = find_log(&requested_log, started_unix, &marker);
+        }
         let ready_by_file = fs::read_to_string(&ready_file)
             .ok()
             .map(|t| t.trim() == host_pid.to_string())
             .unwrap_or(false);
-        if tcp_port_open(cfg.game_port) || ready_by_file {
+        let ready_in_log = host_log_path
+            .as_ref()
+            .map(|p| {
+                let text = read_log_text(p);
+                text.contains(&format!("listening on port {}", cfg.game_port))
+                    || text.contains("Asteria_Terrain")
+            })
+            .unwrap_or(false);
+        if tcp_port_open(cfg.game_port) || ready_by_file || ready_in_log {
             log_line(
                 &state,
                 format!(

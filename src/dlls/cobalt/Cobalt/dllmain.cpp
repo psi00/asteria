@@ -5,6 +5,82 @@
 #include "curlhook.h"
 #include "exithook.h"
 #include <MinHook/MinHook.h>
+#include <string>
+
+namespace {
+typedef int (__cdecl *EosCurlEasySetOptFn)(void*, int, ...);
+EosCurlEasySetOptFn RealEosCurlEasySetOpt = nullptr;
+
+const unsigned char EosSetOptPattern[] = {
+    0x89, 0x54, 0x24, 0x10, 0x4C, 0x89, 0x44, 0x24, 0x18,
+    0x4C, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x83, 0xEC, 0x28,
+    0x48, 0x85, 0xC9, 0x75, 0x08, 0x8D, 0x41, 0x2B
+};
+
+int __cdecl EosCurlEasySetOptDetour(void* data, int tag, ...) {
+    va_list arg;
+    va_start(arg, tag);
+    void* value = va_arg(arg, void*);
+    va_end(arg);
+
+    std::string rewritten;
+    if (tag == 10002 /* CURLOPT_URL */ && value) {
+        const char* raw = static_cast<const char*>(value);
+        Uri uri = Uri::Parse(raw);
+        if (uri.Host.ends_with("ol.epicgames.com")
+            || uri.Host.ends_with("epicgames.dev")
+            || uri.Host.ends_with("ol.epicgames.net")
+            || uri.Host.ends_with(".akamaized.net")
+            || uri.Host.ends_with("on.epicgames.com")
+            || uri.Host.ends_with("game-social.epicgames.com")
+            || uri.Host.contains("superawesome.com")
+            || uri.Host.contains("ak.epicgames.com")) {
+            rewritten = Uri::CreateUri(URL_PROTOCOL, URL_HOST, URL_PORT, uri.Path, uri.QueryString);
+            value = const_cast<char*>(rewritten.c_str());
+        }
+    } else if (tag == 64 /* CURLOPT_SSL_VERIFYPEER */) {
+        value = nullptr;
+    }
+    return RealEosCurlEasySetOpt(data, tag, value);
+}
+
+void* FindPatternInModule(HMODULE mod, const unsigned char* pattern, size_t len) {
+    auto base = reinterpret_cast<unsigned char*>(mod);
+    auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
+    auto nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return nullptr;
+    auto sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if (strncmp(reinterpret_cast<const char*>(sec->Name), ".text", 5) != 0) continue;
+        const unsigned char* p = base + sec->VirtualAddress;
+        const size_t size = sec->Misc.VirtualSize;
+        if (size < len) continue;
+        for (size_t j = 0; j + len <= size; ++j) {
+            if (memcmp(p + j, pattern, len) == 0) return const_cast<unsigned char*>(p + j);
+        }
+    }
+    return nullptr;
+}
+
+void InstallEosCurlHook() {
+    for (int i = 0; i < 600; ++i) {
+        HMODULE mod = GetModuleHandleA("EOSSDK-Win64-Shipping.dll");
+        if (mod) {
+            void* target = FindPatternInModule(mod, EosSetOptPattern, sizeof(EosSetOptPattern));
+            if (target) {
+                RealEosCurlEasySetOpt = reinterpret_cast<EosCurlEasySetOptFn>(target);
+                DetourTransactionBegin();
+                DetourUpdateThread(GetCurrentThread());
+                DetourAttach(reinterpret_cast<PVOID*>(&RealEosCurlEasySetOpt), reinterpret_cast<PVOID>(EosCurlEasySetOptDetour));
+                DetourTransactionCommit();
+                return;
+            }
+        }
+        Sleep(100);
+    }
+}
+}
 
 #define DetoursEasy(address, hook) \
 	DetourTransactionBegin(); \
@@ -207,6 +283,7 @@ DWORD WINAPI Main(LPVOID)
     Memcury::VEHHook::Init();
 #endif
 
+    CreateThread(0, 0, (LPTHREAD_START_ROUTINE)InstallEosCurlHook, 0, 0, 0);
     bool curlResult = InitializeCurlHook();
     InitializeEOSCurlHook();
     InitializeExitHook();
