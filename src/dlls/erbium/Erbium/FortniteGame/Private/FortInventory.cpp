@@ -193,27 +193,27 @@ void AFortInventory::RemoveWeaponAbilities(AActor* Weapon__Uncasted)
 
     if (AbilitySystemComponent && ClearAbility)
     {
-        if (Weapon->PrimaryAbilitySpecHandle.Handle != -1)
+        if (Weapon->HasPrimaryAbilitySpecHandle() && Weapon->PrimaryAbilitySpecHandle.Handle != -1)
         {
             ClearAbility(AbilitySystemComponent, Weapon->PrimaryAbilitySpecHandle);
             Weapon->PrimaryAbilitySpecHandle.Handle = -1;
         }
-        if (Weapon->SecondaryAbilitySpecHandle.Handle != -1)
+        if (Weapon->HasSecondaryAbilitySpecHandle() && Weapon->SecondaryAbilitySpecHandle.Handle != -1)
         {
             ClearAbility(AbilitySystemComponent, Weapon->SecondaryAbilitySpecHandle);
             Weapon->SecondaryAbilitySpecHandle.Handle = -1;
         }
-        if (Weapon->ReloadAbilitySpecHandle.Handle != -1)
+        if (Weapon->HasReloadAbilitySpecHandle() && Weapon->ReloadAbilitySpecHandle.Handle != -1)
         {
             ClearAbility(AbilitySystemComponent, Weapon->ReloadAbilitySpecHandle);
             Weapon->ReloadAbilitySpecHandle.Handle = -1;
         }
-        if (Weapon->ImpactAbilitySpecHandle.Handle != -1)
+        if (Weapon->HasImpactAbilitySpecHandle() && Weapon->ImpactAbilitySpecHandle.Handle != -1)
         {
             ClearAbility(AbilitySystemComponent, Weapon->ImpactAbilitySpecHandle);
             Weapon->ImpactAbilitySpecHandle.Handle = -1;
         }
-        if (Weapon->EquippedAbilityHandles.Num())
+        if (Weapon->HasEquippedAbilityHandles() && Weapon->EquippedAbilityHandles.Num())
         {
             for (int i = 0; i < Weapon->EquippedAbilityHandles.Num(); i++)
             {
@@ -224,10 +224,15 @@ void AFortInventory::RemoveWeaponAbilities(AActor* Weapon__Uncasted)
             }
         }
     }
-    if (Weapon->EquippedAbilityHandles.Num())
+    if (Weapon->HasEquippedAbilityHandles() && Weapon->EquippedAbilityHandles.Num())
+    {
+        // Weapon-side cleanup only: when the ASC/ClearAbility are unavailable the spec
+        // handles are dropped without clearing the underlying abilities (the weapon is
+        // being unequipped/destroyed anyway).
         Weapon->EquippedAbilityHandles.ResetNum();
+    }
 
-    if (Weapon->EquippedAbilitySetHandles.Num())
+    if (Weapon->HasEquippedAbilitySetHandles() && Weapon->EquippedAbilitySetHandles.Num())
     {
         for (int i = 0; i < Weapon->EquippedAbilitySetHandles.Num(); i++)
         {
