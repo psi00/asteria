@@ -8990,15 +8990,98 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         B.Harvesting=false;B.HarvestTarget={};B.SavedGun={};B.ProbeTime=0;
     }
 
+    // 24.30 keeps the pickaxe swing in reflected weapon properties (PickaxeHarvestingMontage
+    // / WeaponPrimaryAbilityMontage) rather than the old fixed PlayerMeleeCombo path.
+    inline UObject* BotObjectProperty(const UObject* Obj,const char* Name)
+    {
+        if(!Obj || !Name)return nullptr;
+        auto Prop=Obj->GetProperty(Name);
+        if(!Prop || !Prop->Class || Prop->Class->Name.ToString()!="ObjectProperty")return nullptr;
+        auto Off=GetFromOffset<uint32>(Prop,Offsets::Offset_Internal);
+        if(Off==uint32(-1))return nullptr;
+        return GetFromOffset<UObject*>(Obj,Off);
+    }
+    inline UObject* BotSoftMontageProperty(const UObject* Obj,const char* Name)
+    {
+        if(!Obj)return nullptr;
+        auto Prop=Obj->GetProperty(Name);
+        if(!Prop || !Prop->Class || Prop->Class->Name.ToString()!="SoftObjectProperty")return nullptr;
+        auto Off=GetFromOffset<uint32>(Prop,Offsets::Offset_Internal);
+        if(Off==uint32(-1))return nullptr;
+        auto& Soft=GetFromOffset<FSoftObjectPtr>(Obj,Off);
+        const UObject* O=Soft.Get();
+        if(!O && VersionInfo.FortniteVersion>=23){
+            const uint8* Raw=(const uint8*)&Soft;
+            int PkgOff=VersionInfo.EngineVersion>=5.3?0x8:0x10,AssetOff=VersionInfo.EngineVersion>=5.3?0xC:0x18;
+            FName Pkg{};FName Asset{};
+            memcpy(&Pkg,Raw+PkgOff,sizeof(FName));memcpy(&Asset,Raw+AssetOff,sizeof(FName));
+            if(Pkg.ComparisonIndex>0 && Pkg.ComparisonIndex<=20000000){
+                auto W=Pkg.ToWString();std::wstring Path(W.c_str());
+                if(Path.find(L'.')==std::wstring::npos && Asset.ComparisonIndex>0 && Asset.ComparisonIndex<=20000000){
+                    auto A=Asset.ToWString();
+                    if(!A.empty() && A.find(L'/')==std::wstring::npos)Path+=L"."+std::wstring(A.c_str());
+                }
+                if(Path.size()>3 && Path[0]==L'/')O=LoadBotAsset(Path.c_str(),FindClass("AnimMontage"));
+            }
+        }
+        if(O && O->Class && O->Class->Name.ToString()=="AnimMontage")return const_cast<UObject*>(O);
+        return nullptr;
+    }
+    inline UObject* BotWeaponSwingMontageProp(const UObject* Obj)
+    {
+        if(!Obj || !Obj->Class)return nullptr;
+        auto IsMontage=[](const UObject* O){return O && O->Class && O->Class->Name.ToString()=="AnimMontage";};
+        for(const char* Name:{"PickaxeHarvestingMontage","WeaponPrimaryAbilityMontage","PrimaryAbilityAnimation","PrimaryAbilityMontage","SecondaryAbilityAnimation","SwingMontage"}){
+            auto V=BotObjectProperty(Obj,Name);
+            if(IsMontage(V))return V;
+            if(auto SoftV=BotSoftMontageProperty(Obj,Name))return SoftV;
+        }
+        return nullptr;
+    }
+    inline UObject* BotPickaxeSwingMontage(Bot& B)
+    {
+        auto IsMontage=[](const UObject* O){return O && O->Class && O->Class->Name.ToString()=="AnimMontage";};
+        auto TryObj=[&](const UObject* Obj)->UObject*{
+            if(!Obj)return nullptr;
+            if(auto M=BotWeaponSwingMontageProp(Obj))return M;
+            auto C=Obj->Class;
+            if(C)if(auto D=C->GetDefaultObj())if(D && (const UObject*)D!=Obj)if(auto M=BotWeaponSwingMontageProp(D))return M;
+            return nullptr;
+        };
+        auto W=B.Pawn && !B.Pawn->bActorIsBeingDestroyed?(UObject*)B.Pawn->CurrentWeapon:nullptr;
+        if(!W)W=(UObject*)B.HarvestWeapon.Get();
+        if(W){
+            if(auto M=TryObj(W))return M;
+            if(auto Item=BotObjectProperty(W,"CachedCosmeticItemDefinition"))if(auto M=TryObj(Item))return M;
+            auto Weapon=(AFortWeapon*)W;
+            if(Weapon->HasWeaponData() && Weapon->WeaponData)if(auto M=TryObj((const UObject*)Weapon->WeaponData))return M;
+            if(auto M=FindMontageIn(W))return M;
+        }
+        if(B.PickaxeDefinition)if(auto M=TryObj((const UObject*)B.PickaxeDefinition))return M;
+        if(B.PickaxeSkin)if(auto M=TryObj((const UObject*)B.PickaxeSkin))return M;
+        // Last resort: old path if present, then an already-loaded pickaxe/harvest montage.
+        static UObject* Legacy=nullptr;static bool TriedLegacy=false;
+        if(!TriedLegacy){TriedLegacy=true;Legacy=(UObject*)LoadBotAsset(L"/Game/Animation/Game/MainPlayer/Montages/Melee/PlayerMeleeCombo.PlayerMeleeCombo",FindClass("AnimMontage"));}
+        if(IsMontage(Legacy))return Legacy;
+        return FindLoadedMontage({"pickaxeharvest","pickaxe_harvest","meleecombo","meleeattack","playerharvest","harvesting"});
+    }
     inline void ReplicateHarvestSwing(Bot& B) {
         if(!SharedBotSeason())return;
         auto ASC=B.State?B.State->AbilitySystemComponent:nullptr;
-        auto Type=FindStruct("GameplayAbilityRepAnimMontage");auto Off=ASC?ASC->GetOffset("RepAnimMontageInfo"):uint32(-1);
-        static UObject* Montage=nullptr;
-        if(!Montage)Montage=(UObject*)LoadBotAsset(L"/Game/Animation/Game/MainPlayer/Montages/Melee/PlayerMeleeCombo.PlayerMeleeCombo",FindClass("AnimMontage"));
-        if(!ASC || !Type || Type->GetPropertiesSize()!=48 || Off==uint32(-1) || !Montage)return;
+        auto Type=FindStruct("GameplayAbilityRepAnimMontage");
+        auto LocalType=FindStruct("GameplayAbilityLocalAnimMontage");
+        auto Off=ASC?ASC->GetOffset("RepAnimMontageInfo"):uint32(-1);
+        auto LocalOff=ASC?ASC->GetOffset("LocalAnimMontageInfo"):uint32(-1);
+        int RepSize=Type?Type->GetPropertiesSize():0;
+        int LocalSize=LocalType?LocalType->GetPropertiesSize():0;
+        UObject* Montage=BotPickaxeSwingMontage(B);
+        static int AnimLogs=0;
+        if(AnimLogs<4){++AnimLogs;char L[300];
+            snprintf(L,sizeof(L),"melee anim: montage=%s repSize=%d repOff=%u localSize=%d localOff=%u\n",
+                Montage?Montage->Name.ToString().c_str():"none",RepSize,Off,LocalSize,LocalOff);AppendBotLog(L);}
+        if(!ASC || !Type || RepSize<16 || Off==uint32(-1) || !Montage)return;
         auto ForceProperty=Type->GetProperty("ForcePlayBit");auto ForceOffset=Type->GetOffset("ForcePlayBit");
-        if(!ForceProperty || ForceOffset>=48)return;
+        if(!ForceProperty || ForceOffset>=uint32(RepSize))return;
         // Native playback may already toggle this bit. Capture the old value first;
         // XOR after playback can toggle it twice and hide consecutive swings from clients.
         const bool RestartBit=(GetFromOffset<uint8>((uint8*)ASC+Off,ForceOffset)&ForceProperty->GetFieldMask())==0;
@@ -9017,21 +9100,20 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
                 if(NO!=uint32(-1) && A.Num()>0 && A.Num()<64)for(int I=0;I<A.Num();++I){auto N=GetFromOffset<FName>(&A.Get(I,Sections->GetPropertiesSize()),NO).ToString();AppendBotLog((std::string("SELFTEST melee section=")+N.c_str()+"\n").c_str());}}
         }
         auto Data=(uint8*)ASC+Off;
-        auto Put=[&](const char* Name,const auto& Value){auto O=Type->GetOffset(Name);if(O!=uint32(-1) && O+sizeof(Value)<=48)memcpy(Data+O,&Value,sizeof(Value));};
+        auto Put=[&](const char* Name,const auto& Value){auto O=Type->GetOffset(Name);if(O!=uint32(-1) && O+sizeof(Value)<=size_t(RepSize))memcpy(Data+O,&Value,sizeof(Value));};
         Put("AnimMontage",Montage);Put("PlayRate",1.f);Put("Position",0.f);Put("BlendTime",.1f);Put("NextSectionID",uint8(0));
         for(auto Name:{"IsStopped","ForcePlayBit","SkipPositionCorrection"})if(auto P=Type->GetProperty(Name)){
-            auto O=Type->GetOffset(Name);auto Mask=P->GetFieldMask();if(O>=48)continue;
+            auto O=Type->GetOffset(Name);auto Mask=P->GetFieldMask();if(O>=uint32(RepSize))continue;
             if(strcmp(Name,"ForcePlayBit")==0)Data[O]=RestartBit?(Data[O]|Mask):(Data[O]&~Mask);else Data[O]&=~Mask;
         }
         // ASC copies its local montage back into the replicated montage on tick.
         // Keep both records in sync so that tick cannot replace this swing with an old montage.
-        auto LocalType=FindStruct("GameplayAbilityLocalAnimMontage");auto LocalOff=ASC->GetOffset("LocalAnimMontageInfo");
-        if(LocalType && LocalType->GetPropertiesSize()==48 && LocalOff!=uint32(-1)){
+        if(LocalType && LocalOff!=uint32(-1) && LocalSize>=8){
             auto Local=(uint8*)ASC+LocalOff;auto M=LocalType->GetOffset("AnimMontage");
-            if(M!=uint32(-1) && M+sizeof(Montage)<=48)memcpy(Local+M,&Montage,sizeof(Montage));
+            if(M!=uint32(-1) && M+sizeof(Montage)<=size_t(LocalSize))memcpy(Local+M,&Montage,sizeof(Montage));
             auto P=LocalType->GetProperty("PlayBit");auto RP=Type->GetProperty("ForcePlayBit");
             auto O=LocalType->GetOffset("PlayBit"),RO=Type->GetOffset("ForcePlayBit");
-            if(P && RP && O<48 && RO<48){auto Mask=P->GetFieldMask();Local[O]=(Data[RO]&RP->GetFieldMask())?(Local[O]|Mask):(Local[O]&~Mask);}
+            if(P && RP && O<uint32(LocalSize) && RO<uint32(RepSize)){auto Mask=P->GetFieldMask();Local[O]=(Data[RO]&RP->GetFieldMask())?(Local[O]|Mask):(Local[O]&~Mask);}
         }
         B.State->ForceNetUpdate();B.Pawn->ForceNetUpdate();
     }
@@ -9077,6 +9159,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         B.MeleeCooldown=B.Skill==0?1.1f:B.Skill==1?.9f:.75f;
         StopBotFire(B);
         ReplicateHarvestSwing(B);
+        if(B.Pawn->HasbWeaponActivated()){B.Pawn->bWeaponActivated=true;B.Pawn->ForceNetUpdate();}
         auto FireTime=W->GetOffset("LastFireTimeVerified");
         if(FireTime!=uint32(-1))GetFromOffset<float>(W,FireTime)=static_cast<float>(UGameplayStatics::GetTimeSeconds(UWorld::GetWorld()));
         if(auto Rep=W->GetFunction("SetReplicates"))W->Call<void>(Rep,true);
