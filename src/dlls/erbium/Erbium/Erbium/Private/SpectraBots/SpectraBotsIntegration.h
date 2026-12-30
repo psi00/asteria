@@ -45,6 +45,7 @@ extern bool SyndicateServerReady; // FortGameMode.cpp: true once the island has 
 #include "../../../FortniteGame/Public/BuildingFoundation.h"
 #include "../../../FortniteGame/Public/BuildingContainer.h"
 #include "../../../FortniteGame/Public/FortLootPackage.h"
+#include "../../../FortniteGame/Public/Syndicate2430LootPool.h"
 #include "../../../FortniteGame/Public/FortSafeZoneIndicator.h"
 extern int ApplySyndicateStyles(AFortPlayerControllerAthena*,AFortPlayerPawnAthena*,UAthenaCharacterItemDefinition*,const std::vector<std::pair<std::string,std::string>>&,const UObject* (&)[6]);
 extern void ValidateSyndicateLegacyLocker(AFortPlayerControllerAthena*,AFortPlayerPawnAthena*);
@@ -4732,10 +4733,10 @@ namespace SpectraBots
         // Asked for often: a full loot-table scan per call made Season 6+ servers drop
         // to ~9 ticks per second, so scans are limited to one every 5 seconds.
         // Loot entries only resolve once their items are loaded, so keep topping the
-        // pool up every 5 seconds until it is well filled.
+        // pool up until three walks in a row add nothing.
         static std::vector<const UFortWeaponItemDefinition*> Pool;
-        static ULONGLONG NextScan=0;
-        if(Pool.size()>=12 || GetTickCount64()<NextScan)return Pool;
+        static ULONGLONG NextScan=0;static int Stable=0;
+        if(Stable>=3 || GetTickCount64()<NextScan)return Pool;
         NextScan=GetTickCount64()+5000;
         const size_t Before=Pool.size();
         for(auto& Group:LootPackageMap)for(auto Entry:Group.second) {
@@ -4752,11 +4753,12 @@ namespace SpectraBots
             if(NewBotSeason() && !NewSeasonBotGunName(Name))continue;
             if(std::find(Pool.begin(),Pool.end(),Gun)==Pool.end())Pool.push_back(Gun);
         }
+        Stable=Pool.size()==Before && !Pool.empty()?Stable+1:0;
         if(Pool.size()!=Before){char L[96];snprintf(L,sizeof(L),"loot: bot gun pool has %d weapons\n",int(Pool.size()));AppendBotLog(L);}
         return Pool;
     }
-    // Every gun of this season's loot table the bots can use (same filters as BotLootGuns, without its
-    // 12-gun cap), for the backup loadout: all shotguns and ARs/SMGs at every rarity this season has.
+    // Every gun of this season's loot table the bots can use (same filters as BotLootGuns),
+    // for the backup loadout: all shotguns and ARs/SMGs at every rarity this season has.
     // Rescanned at most every 10 s while it keeps growing (loot entries resolve as items load).
     inline const std::vector<const UFortWeaponItemDefinition*>& SeasonBackupGuns()
     {
@@ -6526,35 +6528,42 @@ namespace SpectraBots
         // still carried in every mode: since loot-only bots (2026-11-14) no bot had a launch pad, bouncer,
         // jump pad or damage trap any more, because bots never picked those up and the grants below were skipped.
         const bool FreeLoadout=!LootTuning(B).NoFreeLoadout;
+        const bool Is2430=SyndicateIs2430Patch(VersionInfo.FortniteVersion);
         int Zone=MatchCircle();
         // Choose once per bot; failed asset loads retry without rerolling the odds.
         if(B.SupplyMobilityRoll<0)B.SupplyMobilityRoll=rand()%100;
         auto Add=[&](const wchar_t* Path,int Count){
             auto Def=(const UFortItemDefinition*)LoadBotAsset(Path,UFortItemDefinition::StaticClass());
             if(!Def)return false;
+            if(Is2430){const std::string Name=Def->Name.ToString().c_str();if(Syndicate2430LootType(Name) && !Syndicate2430LootPoolItem(Name))return false;}
             for(auto& Slot:B.Supplies)if(Slot.first==Def){if(Slot.second<=0)Slot.second=Count;return true;}
             B.Supplies.push_back({Def,Count});return true;
         };
         // Jump pads and directional jump pads: every season whose build has them (was 1.11 only). A build
         // without the item gives up after one try; 1.11 keeps retrying a failed load (its self-test counts on it).
+        // 24.30 has no jump pads in its loot pool.
         if(B.HasGun && !B.LegacyPadSupplied){
-            if(B.LegacyPadRoll<0)B.LegacyPadRoll=rand()%10;
-            if(B.LegacyPadRoll>=2)B.LegacyPadSupplied=true;
-            else B.LegacyPadSupplied=Add(B.LegacyPadRoll==0?L"/Game/Athena/Items/Traps/TID_Floor_Player_Jump_Pad_Free_Direction_Athena.TID_Floor_Player_Jump_Pad_Free_Direction_Athena":L"/Game/Athena/Items/Traps/TID_Floor_Player_Jump_Pad_Athena.TID_Floor_Player_Jump_Pad_Athena",1)
-                || VersionInfo.FortniteVersion!=1.11;
+            if(Is2430)B.LegacyPadSupplied=true;
+            else{
+                if(B.LegacyPadRoll<0)B.LegacyPadRoll=rand()%10;
+                if(B.LegacyPadRoll>=2)B.LegacyPadSupplied=true;
+                else B.LegacyPadSupplied=Add(B.LegacyPadRoll==0?L"/Game/Athena/Items/Traps/TID_Floor_Player_Jump_Pad_Free_Direction_Athena.TID_Floor_Player_Jump_Pad_Free_Direction_Athena":L"/Game/Athena/Items/Traps/TID_Floor_Player_Jump_Pad_Athena.TID_Floor_Player_Jump_Pad_Athena",1)
+                    || VersionInfo.FortniteVersion!=1.11;
+            }
         }
         // Damage trap (spike trap): about 1 bot in 4 carries two. Used for box defense (TryBotPlaceTrap) and
-        // dropped on elimination like the rest of the bot's supplies.
+        // dropped on elimination like the rest of the bot's supplies. 24.30 removed traps from the pool.
         if(B.HasGun && !B.TrapSupplied){
             if(B.TrapRoll<0)B.TrapRoll=rand()%100;
             B.TrapSupplied=true;
-            if(B.TrapRoll<45){
+            if(B.TrapRoll<45 && !Is2430){
                 const bool Got=Add(L"/Game/Athena/Items/Traps/TID_Floor_Spikes_Athena_R_T03.TID_Floor_Spikes_Athena_R_T03",2);
                 static bool Logged=false;if(!Logged){Logged=true;AppendBotLog(Got?"supplies: bots carry spike traps\n":"supplies: spike trap not in this build\n");}
             }
         }
         if(Zone>=1 && !B.MobilitySupplied){
-            if(B.SupplyMobilityRoll>=50)B.MobilitySupplied=true;
+            if(Is2430)B.MobilitySupplied=true; // no traps/movement items in the 24.30 standard pool
+            else if(B.SupplyMobilityRoll>=50)B.MobilitySupplied=true;
             else if(B.SupplyMobilityRoll<30)B.MobilitySupplied=Add(L"/Game/Athena/Items/Traps/TID_Floor_Player_Launch_Pad_Athena.TID_Floor_Player_Launch_Pad_Athena",1);
             // Season 6: bouncers and shockwave grenades are common bot carries (dropped on elimination).
             else if(VersionInfo.FortniteVersion>=6 && VersionInfo.FortniteVersion<7 && B.SupplyMobilityRoll>=34)B.MobilitySupplied=(B.SupplyMobilityRoll<42?Add(L"/Game/Athena/Items/Traps/TID_Context_BouncePad_Athena.TID_Context_BouncePad_Athena",2):Add(L"/Game/Athena/Items/Consumables/ShockwaveGrenade/Athena_ShockGrenade.Athena_ShockGrenade",2)) || Add(L"/Game/Athena/Items/Consumables/KnockGrenade/Athena_KnockGrenade.Athena_KnockGrenade",3);
@@ -6837,6 +6846,7 @@ namespace SpectraBots
         if(Have.Bandage+Have.Medkit+Have.Chug>0)return;
         B.LateSuppliesGiven=true;
         auto Add=[&](const wchar_t* Path,int Count){auto Def=(const UFortItemDefinition*)LoadBotAsset(Path,UFortItemDefinition::StaticClass());if(!Def)return false;
+            if(SyndicateIs2430Patch(VersionInfo.FortniteVersion)){const std::string Name=Def->Name.ToString().c_str();if(Syndicate2430LootType(Name) && !Syndicate2430LootPoolItem(Name))return false;}
             for(auto& Slot:B.Supplies)if(Slot.first==Def){Slot.second=(std::max)(Slot.second,Count);return true;}
             B.Supplies.push_back({Def,Count});return true;};
         const bool Medkit=rand()%2 && Add(L"/Game/Athena/Items/Consumables/Medkit/Athena_Medkit.Athena_Medkit",1);
@@ -6912,10 +6922,11 @@ namespace SpectraBots
                     B.AmmoReserves[Gun->GetAmmoWorldItemDefinition_BP()]+=Gun==Shotgun?32:120;
                     Got+=(Got.empty()?"":" + ")+std::string(Gun->Name.ToString().c_str());
                 }
-                auto AddSupply=[&](const wchar_t* Path,int Count){
-                    auto Def=(const UFortItemDefinition*)LoadBotAsset(Path,UFortItemDefinition::StaticClass());if(!Def)return;
-                    for(auto& Slot:B.Supplies)if(Slot.first==Def){Slot.second=(std::max)(Slot.second,Count);return;}
-                    B.Supplies.push_back({Def,Count});};
+                auto AddSupply=[&](const wchar_t* Path,int Count)->bool{
+                    auto Def=(const UFortItemDefinition*)LoadBotAsset(Path,UFortItemDefinition::StaticClass());if(!Def)return false;
+                    if(SyndicateIs2430Patch(VersionInfo.FortniteVersion)){const std::string Name=Def->Name.ToString().c_str();if(Syndicate2430LootType(Name) && !Syndicate2430LootPoolItem(Name))return false;}
+                    for(auto& Slot:B.Supplies)if(Slot.first==Def){Slot.second=(std::max)(Slot.second,Count);return true;}
+                    B.Supplies.push_back({Def,Count});return true;};
                 if(NeedHeal){
                     if(rand()%2)AddSupply(L"/Game/Athena/Items/Consumables/Medkit/Athena_Medkit.Athena_Medkit",1);
                     else AddSupply(L"/Game/Athena/Items/Consumables/Bandage/Athena_Bandage.Athena_Bandage",5);
@@ -6924,7 +6935,7 @@ namespace SpectraBots
                     // Shield: big shield 1 in 3, otherwise 3 minis; now and then a chug jug in seasons that have one
                     // (an item missing from this build simply does not load, and the next option is used).
                     const int ShieldRoll=rand()%100;bool Shielded=false;
-                    auto TrySupply=[&](const wchar_t* Path,int Count){auto Def=(const UFortItemDefinition*)LoadBotAsset(Path,UFortItemDefinition::StaticClass());if(!Def)return false;AddSupply(Path,Count);return true;};
+                    auto TrySupply=[&](const wchar_t* Path,int Count){return AddSupply(Path,Count);};
                     if(ShieldRoll<8)Shielded=TrySupply(L"/Game/Athena/Items/Consumables/PurpleStuff/Athena_PurpleStuff.Athena_PurpleStuff",1);
                     if(!Shielded && ShieldRoll<38)Shielded=TrySupply(L"/Game/Athena/Items/Consumables/Shields/Athena_Shields.Athena_Shields",1);
                     if(!Shielded)TrySupply(L"/Game/Athena/Items/Consumables/ShieldSmall/Athena_ShieldSmall.Athena_ShieldSmall",3);

@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "../Public/FortLootPackage.h"
+#include "../Public/Syndicate2430LootPool.h"
 #include "../../Erbium/Public/Configuration.h"
 #include "../Public/BuildingContainer.h"
 #include "../Public/FortGameMode.h"
@@ -98,6 +99,9 @@ public:
 void UFortLootPackage::SetupLDSForPackage(TArray<FFortItemEntry*>& LootDrops, SDK::FName Package, int i, FName TierGroup, int WorldLevel, ABuildingContainer* Container)
 {
     TArray<FFortLootPackageData*> LPGroups{};
+    const std::string TierGroupName = TierGroup.ToString().c_str();
+    const bool Is2430 = SyndicateIs2430Patch(VersionInfo.FortniteVersion);
+    const bool Standard2430 = Is2430 && Syndicate2430StandardLootGroup(TierGroupName);
 
     for (auto const& Val : LootPackageMap[Package.ComparisonIndex])
     {
@@ -116,13 +120,44 @@ void UFortLootPackage::SetupLDSForPackage(TArray<FFortItemEntry*>& LootDrops, SD
                 continue;
         }
 
+        if (Is2430)
+        {
+            if (Val->Weight <= 0)
+                continue;
+
+            auto Def = Val->ItemDefinition.Get();
+            if (!Def)
+            {
+                // Unresolved soft item rows in standard groups would consume a weighted pick and
+                // drop nothing; skip them so 24.30 rolls keep their effective drop counts. Package
+                // calls recurse and are filtered at their leaf rows; special tables may use null
+                // rows as deliberate "nothing" weights, so leave those alone.
+                if (Standard2430 && Val->LootPackageCall.Num() <= 1)
+                    continue;
+            }
+            else
+            {
+                const std::string Name = Def->Name.ToString().c_str();
+                if (!Syndicate2430LootRowAllowed(Name, Standard2430))
+                    continue;
+            }
+        }
+
         LPGroups.Add(Val);
     }
 
     if (LPGroups.Num() == 0)
+    {
+        // 24.30 standard groups: if this category filtered down to nothing, retry across the other
+        // categories in the same package instead of losing the drop slot.
+        if (i != -1 && Standard2430)
+            return SetupLDSForPackage(LootDrops, Package, -1, TierGroup, WorldLevel, Container);
+        LPGroups.Free();
         return;
+    }
 
     auto LootPackage = PickWeighted(LPGroups, [](float Total) { return ((float)rand() / 32767.f) * Total; });
+    LPGroups.Free(); // LootPackage points into the loot table, not into this list
     if (!LootPackage)
         return;
 
@@ -358,7 +393,7 @@ void UFortLootPackage::ChooseLootForContainer(TArray<FFortItemEntry*>& LootDrops
     }
 
     int SumWeights = 0;
-    std::unordered_map<int, int> WeightMap;
+    std::map<int, int> WeightMap;
 
     for (int i = 0; i < LootTierData->LootPackageCategoryWeightArray.Num(); i++)
     {
@@ -375,17 +410,7 @@ void UFortLootPackage::ChooseLootForContainer(TArray<FFortItemEntry*>& LootDrops
             auto RandomValue = (float)rand() / 32767.f;
             auto RandomWeight = (int)std::floor(RandomValue * SumWeights);
 
-            int Category = -1;
-            for (auto& [DropCategory, Weight] : WeightMap)
-            {
-                if (RandomWeight <= Weight && RandomWeight <= LootTierData->NumLootPackageDrops)
-                {
-                    Category = DropCategory;
-                    break;
-                }
-
-                RandomWeight -= Weight;
-            }
+            int Category = SyndicateLootRoll::PickCategory(WeightMap, RandomWeight);
 
             if (Category != -1)
             {
@@ -490,11 +515,33 @@ bool UFortLootPackage::SpawnLootHook(ABuildingContainer* Container)
 
     UFortLootPackage::ChooseLootForContainer(LootDrops, RealTierGroup, -1, GameMode->GameState->WorldLevel, Container);
 
+    if (LootDrops.Num() == 0)
+    {
+        const std::string Tier = RealTierGroup.ToString().c_str();
+        const std::string Kind = Container->Class->Name.ToString().c_str();
+        const bool Ammo = Tier.find("Ammo") != std::string::npos || Kind.find("Ammo") != std::string::npos;
+        const bool Chest = !Ammo && (Tier.find("Treasure") != std::string::npos || Tier.find("Chest") != std::string::npos
+            || Kind.find("Chest") != std::string::npos || Kind.find("Treasure") != std::string::npos);
+        const bool Floor = !Ammo && !Chest && (Tier.find("FloorLoot") != std::string::npos || Kind.find("FloorLoot") != std::string::npos);
+        bool HasRows = false;
+        auto Found = TierDataMap.find(RealTierGroup.ComparisonIndex);
+        if (Found != TierDataMap.end())
+            for (auto TierRow : Found->second)
+                if (TierRow && TierRow->Weight > 0) { HasRows = true; break; }
+        if (SyndicateLootRoll::ShouldFallBack(Ammo || Chest, Floor, HasRows))
+        {
+            static auto FallbackChest = FName(L"Loot_AthenaTreasure");
+            static auto FallbackAmmo = FName(L"Loot_AthenaAmmoLarge");
+            UFortLootPackage::ChooseLootForContainer(LootDrops, Ammo ? FallbackAmmo : FallbackChest, -1, GameMode->GameState->WorldLevel, Container);
+        }
+    }
+
     for (auto& LootDrop : LootDrops)
     {
         AFortInventory::SpawnPickup(Container, *LootDrop);
         free(LootDrop);
     }
+    LootDrops.Free();
 
     Container->bAlreadySearched = true;
     Container->OnRep_bAlreadySearched();
@@ -719,8 +766,30 @@ void UFortLootPackage::Hook()
     return;
 }
 
-bool SyndicateInChapter2LootPool(const UObject* Item) { return true; }
-bool SyndicateVaultedThisSeason(const UObject* Item) { return false; }
+bool SyndicateInChapter2LootPool(const UObject* Item)
+{
+    if (!Item)
+        return false;
+    if (SyndicateIs2430Patch(VersionInfo.FortniteVersion))
+    {
+        const std::string Name = Item->Name.ToString().c_str();
+        return Syndicate2430BotLootItem(Name);
+    }
+    return true;
+}
+
+bool SyndicateVaultedThisSeason(const UObject* Item)
+{
+    if (!Item)
+        return false;
+    if (SyndicateIs2430Patch(VersionInfo.FortniteVersion))
+    {
+        const std::string Name = Item->Name.ToString().c_str();
+        return Syndicate2430LootType(Name) && !Syndicate2430LootAllowed(Name, false);
+    }
+    return false;
+}
+
 UObject* SyndicateClassicArPumpSwap(UObject* Item) { return Item; }
 
 UObject* SyndicateBatmanGrapnel() { return nullptr; }

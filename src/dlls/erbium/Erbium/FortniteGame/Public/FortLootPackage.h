@@ -1,6 +1,7 @@
 #pragma once
 #include "../../pch.h"
 #include "../../Engine/Public/DataTable.h"
+#include "LootRoll.h"
 #include "FortGameStateAthena.h"
 #include "FortInventory.h"
 
