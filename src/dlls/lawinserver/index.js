@@ -14,7 +14,7 @@ fs.readdirSync(path.join(__dirname, "src", "routes")).forEach((fileName) => {
 });
 
 const port = process.env.PORT || 3551;
-express.listen(port, () => {
+express.listen(port, "127.0.0.1", () => {
     console.log("LawinServer started listening on port", port);
 
     require("./src/xmpp/xmpp");

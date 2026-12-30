@@ -80,42 +80,12 @@ inline CURLcode CurlEasySetOptDetour(struct Curl_easy* data, CURLoption tag, ...
 		std::cout << "URL: " << uri.Host << uri.Path << '\n';
 
 #if defined(URL_HOST) && defined(URL_PROTOCOL) && defined(URL_PORT)
-		if (uri.Host.ends_with(XOR("ol.epicgames.com"))
-			|| uri.Host.ends_with(XOR("epicgames.dev")) // wooo eos
-			|| uri.Host.ends_with(XOR("ol.epicgames.net")) // i forgor what endpoint this was for
-			|| uri.Host.ends_with(XOR(".akamaized.net"))
-			|| uri.Host.ends_with(XOR("on.epicgames.com"))
-			|| uri.Host.ends_with(XOR("game-social.epicgames.com"))
-			|| uri.Host.contains(XOR("superawesome.com"))
-			|| uri.Host.contains(XOR("ak.epicgames.com")))
+		const bool isHttp = (uri.Protocol == "http" || uri.Protocol == "https" || uri.Protocol == "ws" || uri.Protocol == "wss");
+		const bool isLoopback = (uri.Host == "127.0.0.1" || uri.Host == "localhost" || uri.Host == "::1" || uri.Host == "[::1]");
+		if (isHttp && !uri.Host.empty() && !isLoopback)
 		{
-			if (CobaltUsage == ECobaltUsage::Private)
-			{
-				url = Uri::CreateUri(URL_PROTOCOL, URL_HOST, URL_PORT, uri.Path, uri.QueryString);
-			}
-			else if (CobaltUsage == ECobaltUsage::Hybrid)
-			{
-				if (uri.Path.contains("/fortnite/api/v2/versioncheck/")) {
-					url = Uri::CreateUri(URL_PROTOCOL, URL_HOST, URL_PORT, uri.Path, uri.QueryString);
-				}
-				else if (uri.Path.contains("/fortnite/api/game/v2/profile")) {
-					url = Uri::CreateUri(URL_PROTOCOL, URL_HOST, URL_PORT, uri.Path, uri.QueryString);
-				}
-				else if (uri.Path.contains("/content/api/pages/fortnite-game")) {
-					url = Uri::CreateUri(URL_PROTOCOL, URL_HOST, URL_PORT, uri.Path, uri.QueryString);
-				}
-				else if (uri.Path.contains("/affiliate/api/public/affiliates/slug")) {
-					url = Uri::CreateUri(URL_PROTOCOL, URL_HOST, URL_PORT, uri.Path, uri.QueryString);
-				}
-				else if (uri.Path.contains("/socialban/api/public/v1")) {
-					url = Uri::CreateUri(URL_PROTOCOL, URL_HOST, URL_PORT, uri.Path, uri.QueryString);
-				}
-				else if (uri.Path.contains("/fortnite/api/cloudstorage/system")) {
-					url = Uri::CreateUri(URL_PROTOCOL, URL_HOST, URL_PORT, uri.Path, uri.QueryString);
-				}
-			}
+			url = Uri::CreateUri(URL_PROTOCOL, URL_HOST, URL_PORT, uri.Path, uri.QueryString);
 		}
-
 #endif
 
 		result = CurlSetOpt_(data, tag, url.c_str());
