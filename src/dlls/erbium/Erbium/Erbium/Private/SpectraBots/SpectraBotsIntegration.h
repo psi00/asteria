@@ -142,6 +142,49 @@ namespace SpectraBots
     inline const UObject* BotFindObject(const wchar_t* Path,const UClass* Class){return BotAssetAvailable(Path)?SDK::FindObject(Path,Class):nullptr;}
     template<typename T> inline const T* BotFindObject(const wchar_t* Path,const UClass* Class=T::StaticClass()){return (const T*)BotFindObject(Path,Class);}
 
+    inline void AppendBotLog(const char* Text);
+    // Resolve a hero's Specializations -> CharacterParts on modern builds. On Fortnite
+    // 23+ (UE 5.1/5.2) a TSoftObjectPtr is 0x30 bytes, not the SDK's 0x28, so the
+    // array must be walked with the engine element size. Soft object fields are read
+    // by FSoftObjectPtr::GetPathString() at the modern offsets.
+    inline bool ResolveHeroParts(const UFortHeroType* Hero,const UObject* (&Parts)[6],bool bLog=false)
+    {
+        for(auto& P:Parts)P=nullptr;
+        if(!Hero)return false;
+        if(!Hero->HasSpecializations()){if(bLog)AppendBotLog("outfit: hero has no Specializations property\n");return false;}
+        auto& Specs=Hero->Specializations;
+        int SpecTotal=Specs.Num();if(SpecTotal<0 || SpecTotal>64)return false;
+        int SpecStride=FSoftObjectPtr::Stride();
+        int LoadedSpecs=0,PartCount=0;
+        for(int I=0;I<SpecTotal;++I){
+            auto& SoftSpec=Specs.Get(I,SpecStride);
+            const UFortHeroSpecialization* Spec=(const UFortHeroSpecialization*)SoftSpec.Get();
+            if(!Spec){
+                auto Path=SoftSpec.GetPathString();
+                if(!Path.empty())Spec=(const UFortHeroSpecialization*)LoadBotAsset(Path.c_str(),UFortHeroSpecialization::StaticClass());
+            }
+            if(!Spec)continue;
+            ++LoadedSpecs;
+            if(!Spec->HasCharacterParts())continue;
+            auto& PartsArray=Spec->CharacterParts;
+            int PartTotal=PartsArray.Num();if(PartTotal<0 || PartTotal>64)continue;
+            int PartStride=FSoftObjectPtr::Stride();
+            for(int J=0;J<PartTotal;++J){
+                auto& SoftPart=PartsArray.Get(J,PartStride);
+                const UCustomCharacterPart* Part=(const UCustomCharacterPart*)SoftPart.Get();
+                if(!Part){
+                    auto Path=SoftPart.GetPathString();
+                    if(!Path.empty())Part=(const UCustomCharacterPart*)LoadBotAsset(Path.c_str(),UCustomCharacterPart::StaticClass());
+                }
+                if(!Part || !Part->HasCharacterPartType())continue;
+                uint8 Type=Part->CharacterPartType;
+                if(Type<6){Parts[Type]=Part;++PartCount;}
+            }
+        }
+        if(bLog)AppendBotLog(("outfit: hero resolve specs="+std::to_string(SpecTotal)+" loadedSpecs="+std::to_string(LoadedSpecs)+" parts="+std::to_string(PartCount)+"\n").c_str());
+        return Parts[0] && Parts[1];
+    }
+
     inline void CommitBotDamageAttribute(AFortPlayerPawnAthena* Pawn,const char* Name,float Value);
     // Season families (BotSeason.h): every build runs the bots, listed or not. Seasons 6 and later share the
     // Season 5 behaviour, with loot, towns, storm and phases read from the running build.
@@ -2014,6 +2057,9 @@ namespace SpectraBots
         if(Default) Choices={L"CID_001_Athena_Commando_F_Default",L"CID_002_Athena_Commando_F_Default",L"CID_003_Athena_Commando_F_Default",L"CID_004_Athena_Commando_F_Default",L"CID_005_Athena_Commando_M_Default",L"CID_006_Athena_Commando_M_Default",L"CID_007_Athena_Commando_M_Default",L"CID_008_Athena_Commando_M_Default"};
         // Newer builds moved/added cosmetics: use the build's own registry outfit list instead
         // of the old hard-coded Season 1-6 CIDs, which mostly no longer load on 24.30.
+        // On 24.30 the AthenaCharacterItemDefinition registry is empty on the host, so fall
+        // back to the Athena hero types directly (they carry Specializations -> CharacterParts).
+        bool UseHeroChoices=false;
         if(!Default && ForcedOutfit.empty()){
             const auto& Registry=BotRegistryOutfits();
             std::vector<std::wstring> Picks;
@@ -2022,6 +2068,19 @@ namespace SpectraBots
                 std::shuffle(Picks.begin(),Picks.end(),OutfitRandom);
                 if(Picks.size()>80)Picks.resize(80);
                 Choices=Picks;
+            }else{
+                std::vector<std::wstring> HeroNames;
+                for(auto& [Path,N]:SyndicateRegistryAthenaHeroes()){
+                    if(SyndicateJunkCosmetic(N))continue;
+                    std::wstring L=N;for(auto& C:L)C=(wchar_t)towlower(C);
+                    if(L.find(L"_default")!=std::wstring::npos || L.find(L"_menu")!=std::wstring::npos)continue;
+                    HeroNames.push_back(N);
+                }
+                if(!HeroNames.empty()){
+                    std::shuffle(HeroNames.begin(),HeroNames.end(),OutfitRandom);
+                    if(HeroNames.size()>80)HeroNames.resize(80);
+                    Choices=HeroNames;UseHeroChoices=true;
+                }
             }
         }
         std::shuffle(Choices.begin(), Choices.end(), OutfitRandom);
@@ -2030,6 +2089,22 @@ namespace SpectraBots
         for (const auto& Name : Choices)
         {
             if (Name == SelectedSkin) continue;
+            if (UseHeroChoices || Name.rfind(L"HID_",0)==0){
+                std::wstring HeroPath;
+                for(auto& [P,N]:SyndicateRegistryAthenaHeroes())if(N==Name){HeroPath=P;break;}
+                if(HeroPath.empty())continue;
+                auto HeroClass=FindClass("FortHeroType");
+                auto Hero=(UFortHeroType*)BotFindObject<UFortHeroType>(HeroPath.c_str());
+                if(!Hero && HeroClass)Hero=(UFortHeroType*)LoadBotAsset(HeroPath.c_str(),HeroClass);
+                if(!Hero){if(ModernWhy++<4)AppendBotLog(("outfit: hero "+std::string(Name.begin(),Name.end())+" not found\n").c_str());continue;}
+                const UObject* Parts[6]{};
+                if(!ResolveHeroParts(Hero,Parts,ModernWhy<2)){if(ModernWhy++<4)AppendBotLog(("outfit: hero "+std::string(Name.begin(),Name.end())+" parts did not load\n").c_str());continue;}
+                if(!Parts[3])Parts[3]=BotFindObject<UCustomCharacterPart>(L"/Game/Characters/CharacterParts/Backpacks/NoBackpack.NoBackpack");
+                std::copy(std::begin(Parts),std::end(Parts),SelectedParts);
+                SelectedHero=Hero;SelectedSkin=Name;
+                AppendBotLog(("outfit=hero "+std::string(Name.begin(),Name.end())+"\n").c_str());
+                return true;
+            }
             auto Path = L"/Game/Athena/Items/Cosmetics/Characters/" + Name + L"." + Name;
             auto Outfit = BotFindObject<UAthenaCharacterItemDefinition>(Path.c_str());
             if (!Outfit) {
@@ -2041,18 +2116,12 @@ namespace SpectraBots
             auto Hero = Outfit ? Outfit->HeroDefinition : nullptr;
             if (!Hero) { if(ModernWhy++<4)AppendBotLog(("outfit: " + std::string(Name.begin(),Name.end()) + " has no hero\n").c_str()); continue; }
             const UObject* Parts[6]{};
-            for (auto& SoftSpec : Hero->Specializations){
-                auto Spec=SoftSpec.Get();if(!Spec)Spec=(const UFortHeroSpecialization*)LoadBotAsset(SoftSpec.ObjectID.AssetPathName.ToWString().c_str(),UFortHeroSpecialization::StaticClass());
-                if(Spec)for(auto& SoftPart:Spec->CharacterParts){auto Part=SoftPart.Get();if(!Part)Part=(const UCustomCharacterPart*)LoadBotAsset(SoftPart.ObjectID.AssetPathName.ToWString().c_str(),UCustomCharacterPart::StaticClass());
-                    if(Part && Part->CharacterPartType<6)Parts[Part->CharacterPartType]=Part;
-                }
-            }
-            if (!Parts[0] || !Parts[1]) { if(ModernWhy++<4)AppendBotLog(("outfit: " + std::string(Name.begin(),Name.end()) + " parts did not load\n").c_str()); continue; }
+            if(!ResolveHeroParts(Hero,Parts,ModernWhy<2)){if(ModernWhy++<4)AppendBotLog(("outfit: " + std::string(Name.begin(),Name.end()) + " parts did not load\n").c_str());continue;}
             if(Season5Like() && !Default){
                 static const wchar_t* Backpacks[]={L"BID_071_VikingFemale",L"BID_072_VikingMale",L"BID_073_DarkViking",L"BID_074_LifeguardFemale",L"BID_075_TacticalBadass",L"BID_076_Shark",L"BID_077_WeGame",L"BID_078_StreetRacerCobraFemale",L"BID_079_Penguin",L"BID_080_StreetRacerCobraMale",L"BID_081_ScubaMale",L"BID_082_ScubaFemale",L"BID_083_LifeguardMale",L"BID_084_Birthday2018",L"BID_085_ModernMilitary"};
                 auto Id=Backpacks[rand()%std::size(Backpacks)];auto Path=std::wstring(L"/Game/Athena/Items/Cosmetics/Backpacks/")+Id+L"."+Id;
                 if(auto Pack=(UAthenaCharacterPartItemDefinition*)LoadBotAsset(Path.c_str(),UAthenaCharacterPartItemDefinition::StaticClass()))
-                    for(auto& Part:Pack->CharacterParts)if(Part && Part->CharacterPartType<6)Parts[Part->CharacterPartType]=Part;
+                    for(auto& Part:Pack->CharacterParts)if(Part && Part->HasCharacterPartType() && Part->CharacterPartType<6)Parts[Part->CharacterPartType]=Part;
             }
             if (!Parts[3]) Parts[3] = BotFindObject<UCustomCharacterPart>(L"/Game/Characters/CharacterParts/Backpacks/NoBackpack.NoBackpack");
             std::copy(std::begin(Parts), std::end(Parts), SelectedParts);

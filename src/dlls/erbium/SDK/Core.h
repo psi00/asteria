@@ -1146,6 +1146,71 @@ namespace SDK
     class FSoftObjectPtr : public TPersistentObjectPtr<FSoftObjectPath>
     {
     public:
+        // Fortnite 23+ (UE 5.1/5.2) changed FSoftObjectPath to FTopLevelAssetPath
+        // (PackageName FName + AssetName FName, 16 bytes) + SubPathString. The
+        // persistent ptr still has WeakPtr (8) + TagAtLastTest (4) + padding (4),
+        // so the fields move from 0x10/0x14/0x18 to 0x10/0x18/0x20 and one
+        // TSoftObjectPtr element is 0x30 bytes instead of 0x28.
+        static int Stride()
+        {
+            if (VersionInfo.FortniteVersion >= 23)
+                return VersionInfo.EngineVersion >= 5.3 ? 0x20 : 0x30;
+            return (int)sizeof(FSoftObjectPtr);
+        }
+
+        UEAllocatedWString GetPathString() const
+        {
+            if (VersionInfo.FortniteVersion >= 23)
+            {
+                const __int64 Base = (__int64)this;
+                if (VersionInfo.EngineVersion < 5.3)
+                {
+                    const auto& PackageName = *(const FName*)(Base + 0x10);
+                    const auto& AssetName = *(const FName*)(Base + 0x18);
+                    const auto& SubPathString = *(const FString*)(Base + 0x20);
+                    if (PackageName.ComparisonIndex <= 0 || PackageName.ComparisonIndex > 20000000)
+                        return {};
+                    auto FullPath = PackageName.ToWString();
+                    if (FullPath.find(L'.') == std::wstring::npos && AssetName.ComparisonIndex > 0 && AssetName.ComparisonIndex <= 20000000)
+                    {
+                        auto Asset = AssetName.ToWString();
+                        if (!Asset.empty())
+                            FullPath += L"." + Asset;
+                    }
+                    int SubNum = SubPathString.Num();
+                    if (SubNum > 0 && SubNum < 2048 && SubPathString.Data && !IsBadReadPtr((const void*)SubPathString.Data, size_t(SubNum) * sizeof(wchar_t)))
+                        FullPath += L":" + SubPathString.ToWString();
+                    return FullPath;
+                }
+
+                const auto& PackageName = *(const FName*)(Base + 0x8);
+                const auto& AssetName = *(const FName*)(Base + 0xC);
+                const auto& SubPathString = *(const FString*)(Base + 0x10);
+                if (PackageName.ComparisonIndex <= 0 || PackageName.ComparisonIndex > 20000000)
+                    return {};
+                auto FullPath = PackageName.ToWString();
+                if (FullPath.find(L'.') == std::wstring::npos && AssetName.ComparisonIndex > 0 && AssetName.ComparisonIndex <= 20000000)
+                {
+                    auto Asset = AssetName.ToWString();
+                    if (!Asset.empty())
+                        FullPath += L"." + Asset;
+                }
+                int SubNum = SubPathString.Num();
+                if (SubNum > 0 && SubNum < 2048 && SubPathString.Data && !IsBadReadPtr((const void*)SubPathString.Data, size_t(SubNum) * sizeof(wchar_t)))
+                    FullPath += L":" + SubPathString.ToWString();
+                return FullPath;
+            }
+
+            if (ObjectID.AssetPathName.ComparisonIndex > 0)
+            {
+                auto FullPath = ObjectID.AssetPathName.ToWString();
+                if (ObjectID.SubPathString.Num() > 0 && ObjectID.SubPathString.Num() < 2048)
+                    FullPath += L":" + ObjectID.SubPathString.ToWString();
+                return FullPath;
+            }
+            return {};
+        }
+
         const UObject* InternalGet(const UClass* Class)
         {
             if (!this)
@@ -1164,30 +1229,11 @@ namespace SDK
                     if (AssetLongPathname.Num() > 0)
                         WeakPtr = Ret = FindObject(AssetLongPathname.CStr(), Class);
                 }
-                else if (VersionInfo.FortniteVersion >= 23)
+                else
                 {
-                    auto& PackageName = *(FName*)(__int64(this) + (VersionInfo.EngineVersion < 5.3 ? 0x10 : 0x8));
-                    auto& AssetName = *(FName*)(__int64(this) + (VersionInfo.EngineVersion < 5.3 ? 0x14 : 0xC));
-                    auto& SubPathString = *(FString*)(__int64(this) + (VersionInfo.EngineVersion < 5.3 ? 0x18 : 0x10));
-
-                    if (PackageName.ComparisonIndex > 0)
-                    {
-                        auto FullPath = PackageName.ToWString();
-                        if (AssetName.ComparisonIndex > 0)
-                            FullPath += L"." + AssetName.ToWString();
-                        if (SubPathString.Num() > 0)
-                            FullPath += L":" + SubPathString.ToWString();
-
+                    auto FullPath = GetPathString();
+                    if (!FullPath.empty())
                         WeakPtr = Ret = FindObject(FullPath.c_str(), Class);
-                    }
-                }
-                else if (ObjectID.AssetPathName.ComparisonIndex > 0)
-                {
-                    auto FullPath = ObjectID.AssetPathName.ToWString();
-                    if (ObjectID.SubPathString.Num() > 0)
-                        FullPath += L":" + ObjectID.SubPathString.ToWString();
-
-                    WeakPtr = Ret = FindObject(FullPath.c_str(), Class);
                 }
 
                 return Ret;
