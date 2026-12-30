@@ -41,9 +41,10 @@ void PerformBuildingEditInteraction(AFortPlayerControllerAthena* _this)
 void ClientThread()
 {
     bool bPressed = false;
+    int ConsecutiveFaults = 0;
     while (true)
     {
-        bool bEngineGone = false;
+        bool bFault = false;
         __try
         {
             auto World = UWorld::GetWorld();
@@ -66,7 +67,8 @@ void ClientThread()
                                 if (PlayerController->CheatManager)
                                 {
                                     PlayerController->CheatManager->ObjectFlags &= ~0x1000000;
-                                    TUObjectArray::GetItemByIndex(PlayerController->CheatManager->Index)->Flags &= ~0x4000000;
+                                    if (auto Item = TUObjectArray::GetItemByIndex(PlayerController->CheatManager->Index))
+                                        Item->Flags &= ~0x4000000;
                                 }
                             }
                         }
@@ -76,10 +78,19 @@ void ClientThread()
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
-            bEngineGone = true;
+            bFault = true;
         }
-        if (bEngineGone)
-            break;
+        if (bFault)
+        {
+            // A level transition can fault briefly while the old world is torn down.
+            // Give it a few ticks before permanently stopping the helper thread.
+            if (++ConsecutiveFaults >= 5)
+                break;
+        }
+        else
+        {
+            ConsecutiveFaults = 0;
+        }
 
         if (!bPressed && GetAsyncKeyState(VK_F3))
         {
