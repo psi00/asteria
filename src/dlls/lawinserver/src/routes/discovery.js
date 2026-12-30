@@ -47,11 +47,13 @@ express.get("/links/api/fn/mnemonic/:playlist/related", async (req, res) => {
 })
 
 express.get("/links/api/fn/mnemonic/*", async (req, res) => {
+    const tail = decodeURIComponent((req.path || req.url || "").split("?")[0].split("/").filter(Boolean).pop() || "");
     for (var i in discovery.v2.Panels[1].Pages[0].results) {
-        if (discovery.v2.Panels[1].Pages[0].results[i].linkData.mnemonic == req.url.split("/").slice(-1)[0]) {
-            res.json(discovery.v2.Panels[1].Pages[0].results[i].linkData);
+        if (discovery.v2.Panels[1].Pages[0].results[i].linkData.mnemonic == tail) {
+            return res.json(discovery.v2.Panels[1].Pages[0].results[i].linkData);
         }
     }
+    res.status(404).json({ error: "link not found", mnemonic: tail });
 })
 
 express.post("/api/v1/links/lock-status/:accountId/check", async (req, res) => {
