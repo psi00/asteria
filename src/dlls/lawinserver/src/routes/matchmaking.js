@@ -5,6 +5,7 @@ const path = require("path");
 const iniparser = require("ini");
 const config = iniparser.parse(fs.readFileSync(path.join(__dirname, "..", "..", "Config", "config.ini")).toString());
 const functions = require("./../utils/functions");
+const playlists = require("./../utils/playlists");
 
 let currentbuildUniqueId;
 
@@ -14,7 +15,8 @@ express.get("/fortnite/api/matchmaking/session/findPlayer/*", async (req, res) =
 })
 
 express.get("/fortnite/api/game/v2/matchmakingservice/ticket/player/*", async (req, res) => {
-    currentbuildUniqueId = req.query.bucketId.split(":")[0];
+    currentbuildUniqueId = String(req.query.bucketId || "").split(":")[0];
+    playlists.setFromBucket(req.query.bucketId || req.query.playlist);
 
     res.json({
         "serviceUrl": "ws://127.0.0.1",
@@ -55,7 +57,7 @@ express.get("/fortnite/api/matchmaking/session/:session_id", async (req, res) =>
           "MATCHMAKINGPOOL_s": "Any",
           "STORMSHIELDDEFENSETYPE_i": 0,
           "HOTFIXVERSION_i": 0,
-          "PLAYLISTNAME_s": "Playlist_DefaultSolo",
+          "PLAYLISTNAME_s": playlists.getCurrent().name,
           "SESSIONKEY_s": functions.MakeID().replace(/-/ig, "").toUpperCase(),
           "TENANT_s": "Fortnite",
           "BEACONPORT_i": 15009

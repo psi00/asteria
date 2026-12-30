@@ -3,6 +3,7 @@ const net = require("net");
 const fs = require("fs");
 const path = require("path");
 const ini = require("ini");
+const playlists = require("../utils/playlists");
 
 function hostConfig() {
   try {
@@ -31,11 +32,33 @@ function hostListening(ip, port) {
   });
 }
 
+function hostReadyFor(playlistPath) {
+  const serverDir = path.join(__dirname, "..", "..", "Server");
+  let active = "";
+  try {
+    active = fs.readFileSync(path.join(serverDir, "playlist.active"), "utf8").trim();
+  } catch {
+    return false;
+  }
+  const activeParts = active.split(/\s+/);
+  if (activeParts.length < 2 || activeParts.slice(1).join(" ") !== playlistPath) return false;
+  let occupancy = null;
+  try {
+    occupancy = JSON.parse(fs.readFileSync(path.join(serverDir, "occupancy.json"), "utf8"));
+  } catch {
+    // A fresh host has not published occupancy yet (only done while a human is connected).
+    return true;
+  }
+  if (!occupancy) return false;
+  return String(occupancy.Pid) === activeParts[0] && occupancy.Accepting === true && occupancy.Ended !== true;
+}
+
 async function waitForHost(ws) {
   const { ip, port } = hostConfig();
+  const wanted = playlists.getCurrent().path;
   let waiting = false;
-  for (let i = 0; i < 240; i++) {
-    if (await hostListening(ip, port)) return true;
+  for (let i = 0; i < 360; i++) {
+    if (hostReadyFor(wanted) && (await hostListening(ip, port))) return true;
     if (!waiting) {
       waiting = true;
       try {
