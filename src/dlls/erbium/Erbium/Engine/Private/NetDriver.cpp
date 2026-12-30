@@ -3,8 +3,22 @@
 #include "../../Erbium/Public/Configuration.h"
 #include "../../Erbium/Public/Finders.h"
 #include "../../Erbium/Public/GUI.h"
+#include "../../Erbium/Private/SpectraBots/SpectraBotsIntegration.h"
 #include "../../FortniteGame/Public/BattleRoyaleGamePhaseLogic.h"
 #include "../../FortniteGame/Public/FortGameMode.h"
+
+bool SyndicateListening = true;
+bool SyndicateServerReady = true;
+std::unordered_map<AFortPlayerControllerAthena*, ULONGLONG> SyndicateLeanDropped;
+int ApplySyndicateStyles(AFortPlayerControllerAthena*, AFortPlayerPawnAthena*, UAthenaCharacterItemDefinition*, const std::vector<std::pair<std::string, std::string>>&, const UObject* (&)[6]) { return 0; }
+void ValidateSyndicateLegacyLocker(AFortPlayerControllerAthena*, AFortPlayerPawnAthena*) {}
+void SyndicateHumanStat(AFortPlayerControllerAthena*, AActor*, int, int) {}
+void SyndicateApplySiphonFor(AFortPlayerControllerAthena*) {}
+void SyndicateHeroPartsLegacy(UFortHeroType*, const UObject* (&)[6]) {}
+void SyndicateLateGameAdoptStormCenter() {}
+bool HandleSyndicateBotDeathReport(AFortPlayerControllerAthena* PC, FFortPlayerDeathReport& Report) { return SpectraBots::HandleDeathReport(PC, Report); }
+bool IsSyndicateFinalElimination(AFortPlayerPawnAthena* Pawn) { return Pawn && SpectraBots::FinalizingHumanPawn == Pawn; }
+bool RemoveSyndicateHumanFromBotMatch(AFortPlayerControllerAthena* PC) { return SpectraBots::RemoveHumanFromBotMatch(PC); }
 
 uint32_t NetworkObjectListOffset = 0;
 uint32_t ReplicationFrameOffset = 0;
@@ -482,6 +496,14 @@ void ServerReplicateActors(UNetDriver* Driver, float DeltaSeconds)
 
 void UNetDriver::TickFlush(UNetDriver* Driver, float DeltaSeconds)
 {
+    if (UWorld::GetWorld() && Driver == (UNetDriver*)UWorld::GetWorld()->NetDriver)
+    {
+        bool HumanConnected = false;
+        for (auto Conn : Driver->ClientConnections)
+            if (Conn && Conn->PlayerController && Conn->PlayerController->PlayerState) { HumanConnected = true; break; }
+        if (HumanConnected) SpectraBots::Tick(DeltaSeconds);
+    }
+
     if (VersionInfo.FortniteVersion >= 25.20)
     {
         auto GamePhaseLogic = UFortGameStateComponent_BattleRoyaleGamePhaseLogic::Get(UWorld::GetWorld());
@@ -556,6 +578,14 @@ void UNetDriver::TickFlush(UNetDriver* Driver, float DeltaSeconds)
 uint64_t ServerReplicateActors_;
 void UNetDriver::TickFlush__RepGraph(UNetDriver* Driver, float DeltaSeconds)
 {
+    if (UWorld::GetWorld() && Driver == (UNetDriver*)UWorld::GetWorld()->NetDriver)
+    {
+        bool HumanConnected = false;
+        for (auto Conn : Driver->ClientConnections)
+            if (Conn && Conn->PlayerController && Conn->PlayerController->PlayerState) { HumanConnected = true; break; }
+        if (HumanConnected) SpectraBots::Tick(DeltaSeconds);
+    }
+
     if (Driver->ReplicationDriver)
     {
         // this is our main netdriver
@@ -664,6 +694,14 @@ void SendClientMoveAdjustments(UNetDriver* Driver)
 
 void UNetDriver::TickFlush__Iris(UNetDriver* Driver, float DeltaSeconds)
 {
+    if (UWorld::GetWorld() && Driver == (UNetDriver*)UWorld::GetWorld()->NetDriver)
+    {
+        bool HumanConnected = false;
+        for (auto Conn : Driver->ClientConnections)
+            if (Conn && Conn->PlayerController && Conn->PlayerController->PlayerState) { HumanConnected = true; break; }
+        if (HumanConnected) SpectraBots::Tick(DeltaSeconds);
+    }
+
     if (VersionInfo.FortniteVersion >= 25.20)
     {
         auto GamePhaseLogic = UFortGameStateComponent_BattleRoyaleGamePhaseLogic::Get(UWorld::GetWorld());

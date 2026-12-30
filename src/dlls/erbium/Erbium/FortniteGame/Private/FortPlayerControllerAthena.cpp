@@ -1082,13 +1082,24 @@ uint8 ToDeathCause(AFortPlayerPawnAthena* Pawn, FGameplayTagContainer& DeathTags
 }
 
 uint64 RemoveFromAlivePlayers_ = 0;
+extern bool HandleSyndicateBotDeathReport(AFortPlayerControllerAthena*, FFortPlayerDeathReport&);
+extern bool IsSyndicateFinalElimination(AFortPlayerPawnAthena*);
+extern bool RemoveSyndicateHumanFromBotMatch(AFortPlayerControllerAthena*);
 void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* PlayerController, FFortPlayerDeathReport& DeathReport)
 {
+    if (HandleSyndicateBotDeathReport(PlayerController, DeathReport))
+        return;
     if (!PlayerController)
         return ClientOnPawnDiedOG(PlayerController, DeathReport);
     auto GameMode = (AFortGameMode*)UWorld::GetWorld()->AuthorityGameMode;
-    auto GameState = (AFortGameStateAthena*)GameMode->GameState;
+    auto GameState = GameMode ? (AFortGameStateAthena*)GameMode->GameState : nullptr;
     auto PlayerState = (AFortPlayerStateAthena*)PlayerController->PlayerState;
+    if (!GameState || !PlayerState || !PlayerController->Pawn)
+        return ClientOnPawnDiedOG(PlayerController, DeathReport);
+    auto DownedPawn = PlayerController->MyFortPawn ? PlayerController->MyFortPawn : PlayerController->Pawn;
+    const bool Finalizing = IsSyndicateFinalElimination(DownedPawn);
+    if (DownedPawn && DownedPawn->IsDBNO() && !Finalizing)
+        return;
 
     if (PlayerController->WorldInventory && PlayerController->Pawn &&
         ((PlayerController->Pawn->HasbShouldDropItemsOnDeath() ? PlayerController->Pawn->bShouldDropItemsOnDeath : true) && !FConfiguration::bKeepInventory))
@@ -1116,16 +1127,13 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
         if (PlayerState->HasDeathInfo())
         {
             memset(&PlayerState->DeathInfo, 0, FDeathInfo::Size());
-            PlayerState->DeathInfo.bDBNO = PlayerController->Pawn ? PlayerController->Pawn->IsDBNO() : false;
+            PlayerState->DeathInfo.bDBNO = !Finalizing && PlayerController->Pawn && PlayerController->Pawn->IsDBNO();
             if (FDeathInfo::HasKiller())
                 PlayerState->DeathInfo.Killer = KillerPlayerState;
             if (FDeathInfo::HasDeathLocation())
                 PlayerState->DeathInfo.DeathLocation = PlayerState->HasPawnDeathLocation() ? PlayerState->PawnDeathLocation : (PlayerController->Pawn ? PlayerController->Pawn->K2_GetActorLocation() : FVector());
             if (FDeathInfo::HasDeathTags())
-                PlayerState->DeathInfo.DeathTags =
-                    /*DeathReport.Tags*/ PlayerController->Pawn
-                        ? *(FGameplayTagContainer*)(__int64(&PlayerController->Pawn->MoveSoundStimulusBroadcastInterval) + (VersionInfo.FortniteVersion >= 11 && VersionInfo.FortniteVersion < 18 ? 0x18 : 0x10))
-                        : FGameplayTagContainer();
+                PlayerState->DeathInfo.DeathTags = VersionInfo.FortniteVersion >= 11 ? DeathReport.Tags : (PlayerController->Pawn ? *(FGameplayTagContainer*)(__int64(&PlayerController->Pawn->MoveSoundStimulusBroadcastInterval) + 0x10) : FGameplayTagContainer());
             if (FDeathInfo::HasDeathClassSlot())
                 PlayerState->DeathInfo.DeathClassSlot = -1;
             PlayerState->DeathInfo.DeathCause = ToDeathCause(PlayerController->Pawn, DeathReport.Tags, PlayerState->DeathInfo.bDBNO);
@@ -1159,6 +1167,8 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
                 KillerPlayerState->OnRep_TeamKillScore();
             }
 
+            bool KillerIsBot = KillerPlayerState->HasbIsABot() && KillerPlayerState->bIsABot;
+
             struct Test
             {
                 AFortPlayerStateAthena* ps;
@@ -1166,18 +1176,21 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
             };
 
             Test t{ PlayerState };
-            KillerPlayerState->ClientReportKill(t);
-            if (KillerPlayerState->HasTeamKillScore())
-                KillerPlayerState->ClientReportTeamKill(KillerPlayerState->TeamKillScore);
+            if (!KillerIsBot)
+            {
+                KillerPlayerState->ClientReportKill(t);
+                if (KillerPlayerState->HasTeamKillScore())
+                    KillerPlayerState->ClientReportTeamKill(KillerPlayerState->TeamKillScore);
+            }
 
             for (auto& Damager : PlayerController->Pawn->Damagers)
             {
-                if (Damager.DamageCauser != KillerPlayerController && Damager.DamageCauser->IsA<AFortPlayerControllerAthena>())
+                if (Damager.DamageCauser && Damager.DamageCauser != KillerPlayerController && Damager.DamageCauser->IsA<AFortPlayerControllerAthena>())
                 {
                     FGameplayTagContainer TargetTags{};
                     auto DamagerController = (AFortPlayerControllerAthena*)Damager.DamageCauser;
 
-                    auto Interface = (IGameplayTagAssetInterface*)PlayerController->Pawn->GetInterface(IGameplayTagAssetInterface::StaticClass());
+                    auto Interface = PlayerController->Pawn ? (IGameplayTagAssetInterface*)PlayerController->Pawn->GetInterface(IGameplayTagAssetInterface::StaticClass()) : nullptr;
                     if (Interface)
                     {
                         auto GetOwnedGameplayTags = (void (*)(IGameplayTagAssetInterface*, FGameplayTagContainer*))Interface->Vft[0x2];
@@ -1185,27 +1198,31 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
                         // Interface->GetOwnedGameplayTags(&TargetTags);
                     }
 
-                    DamagerController->GetQuestManager(1)->SendStatEvent(DamagerController, EFortQuestObjectiveStatEvent::GetKillContribution(), 1, false, PlayerController->Pawn, TargetTags);
+                    if (DamagerController && DamagerController->PlayerState)
+                        DamagerController->GetQuestManager(1)->SendStatEvent(DamagerController, EFortQuestObjectiveStatEvent::GetKillContribution(), 1, false, PlayerController->Pawn, TargetTags);
 
                     TargetTags.GameplayTags.Free();
                     TargetTags.ParentTags.Free();
                 }
             }
 
-            FGameplayTagContainer TargetTags{};
-
-            auto Interface = (IGameplayTagAssetInterface*)PlayerController->Pawn->GetInterface(IGameplayTagAssetInterface::StaticClass());
-            if (Interface)
+            if (!KillerIsBot && KillerPlayerController && KillerPlayerController->PlayerState)
             {
-                auto GetOwnedGameplayTags = (void (*)(IGameplayTagAssetInterface*, FGameplayTagContainer*))Interface->Vft[0x2];
-                GetOwnedGameplayTags(Interface, &TargetTags);
-                // Interface->GetOwnedGameplayTags(&TargetTags);
+                FGameplayTagContainer TargetTags{};
+
+                auto Interface = (IGameplayTagAssetInterface*)PlayerController->Pawn->GetInterface(IGameplayTagAssetInterface::StaticClass());
+                if (Interface)
+                {
+                    auto GetOwnedGameplayTags = (void (*)(IGameplayTagAssetInterface*, FGameplayTagContainer*))Interface->Vft[0x2];
+                    GetOwnedGameplayTags(Interface, &TargetTags);
+                    // Interface->GetOwnedGameplayTags(&TargetTags);
+                }
+
+                KillerPlayerController->GetQuestManager(1)->SendStatEvent(KillerPlayerController, EFortQuestObjectiveStatEvent::GetKill(), 1, false, PlayerController->Pawn, TargetTags);
+
+                TargetTags.GameplayTags.Free();
+                TargetTags.ParentTags.Free();
             }
-
-            KillerPlayerController->GetQuestManager(1)->SendStatEvent(KillerPlayerController, EFortQuestObjectiveStatEvent::GetKill(), 1, false, PlayerController->Pawn, TargetTags);
-
-            TargetTags.GameplayTags.Free();
-            TargetTags.ParentTags.Free();
         }
 
         static auto IsRespawningAllowedFunc = GameState->GetFunction("IsRespawningAllowed");
@@ -1231,23 +1248,24 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
 
             AFortWeapon* DamageCauser = nullptr;
             static auto ProjectileBaseClass = FindClass("FortProjectileBase");
-            if (DeathReport.DamageCauser ? DeathReport.DamageCauser->IsA(ProjectileBaseClass) : false)
+            if (ProjectileBaseClass && DeathReport.DamageCauser && DeathReport.DamageCauser->IsA(ProjectileBaseClass))
             {
                 auto Owner = DeathReport.DamageCauser->Owner;
 
-                if (Owner->Cast<AFortWeapon>())
+                if (Owner && Owner->Cast<AFortWeapon>())
                     DamageCauser = (AFortWeapon*)Owner;
-                else if (auto Controller = Owner->Cast<AFortPlayerControllerAthena>())
-                    DamageCauser = (AFortWeapon*)Controller->Pawn->CurrentWeapon;
-                else if (auto Pawn = Owner->Cast<AFortPlayerPawnAthena>())
+                else if (auto Controller = Owner ? Owner->Cast<AFortPlayerControllerAthena>() : nullptr)
+                    DamageCauser = Controller->Pawn ? (AFortWeapon*)Controller->Pawn->CurrentWeapon : nullptr;
+                else if (auto Pawn = Owner ? Owner->Cast<AFortPlayerPawnAthena>() : nullptr)
                     DamageCauser = (AFortWeapon*)Pawn->CurrentWeapon;
             }
             else if (auto Weapon = DeathReport.DamageCauser ? DeathReport.DamageCauser->Cast<AFortWeapon>() : nullptr)
                 DamageCauser = Weapon;
-            if (RemoveFromAlivePlayers_)
+            if (!RemoveSyndicateHumanFromBotMatch(PlayerController) && RemoveFromAlivePlayers_)
             {
+                UFortItemDefinition* DeathWeaponDef = (DamageCauser && DamageCauser->IsA<AFortWeapon>()) ? DamageCauser->WeaponData : nullptr;
                 ((void (*)(AFortGameMode*, AFortPlayerControllerAthena*, AFortPlayerStateAthena*, AFortPlayerPawnAthena*, UFortItemDefinition*, uint8, char))RemoveFromAlivePlayers_)(
-                    GameMode, PlayerController, KillerPlayerState == PlayerState ? nullptr : KillerPlayerState, KillerPawn, DamageCauser->IsA<AFortWeapon>() ? DamageCauser->WeaponData : nullptr,
+                    GameMode, PlayerController, KillerPlayerState == PlayerState ? nullptr : KillerPlayerState, KillerPawn, DeathWeaponDef,
                     PlayerState->HasDeathInfo() ? PlayerState->DeathInfo.DeathCause : 0, 0);
             }
 
@@ -1259,7 +1277,7 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
                 PlayerController->Pawn->CharacterMovement->ProcessEvent(PlayerController->Pawn->CharacterMovement->GetFunction("DisableMovement"), nullptr);
             }
 
-            if (PlayerController->Pawn && KillerPlayerState && KillerPlayerState != PlayerState && KillerPlayerState->Place == 1)
+            if (PlayerController->Pawn && KillerPlayerState && KillerPlayerState != PlayerState && KillerPlayerState->Place == 1 && KillerPlayerController && !(KillerPlayerState->HasbIsABot() && KillerPlayerState->bIsABot))
             {
                 /*if (PlayerState->Place == 1)
                 {
@@ -1287,7 +1305,8 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
                     StateValues.Add(*Value, FFortItemEntryStateValue::Size());
 
                     free(Value);
-                    KillerPlayerController->WorldInventory->GiveItem(Crown, 1, 0, 0, true, true, 0, StateValues);
+                    if (KillerPlayerController->WorldInventory)
+                        KillerPlayerController->WorldInventory->GiveItem(Crown, 1, 0, 0, true, true, 0, StateValues);
                     StateValues.Free();
                 }
 

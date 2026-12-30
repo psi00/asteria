@@ -4,6 +4,9 @@
 #include "../Public/FortPhysicsPawn.h"
 #include "../Public/FortPlayerControllerAthena.h"
 #include "../Public/FortWeapon.h"
+#include "../Public/FortKismetLibrary.h"
+
+extern uint64_t ApplyCharacterCustomization;
 
 struct _Pad_0xC
 {
@@ -661,4 +664,30 @@ void AFortPlayerPawnAthena::PostLoadHook()
             Hooking::Hook<AFortPlayerPawnAthena>(*(uint32_t*)SetIsInsideSafeZoneVftPtr / 8 + 1, UpdateOutsideSafeZone);
         }
     }
+}
+
+void AFortPlayerPawnAthena::RefreshSeasonTwoAppearance(AFortPlayerPawnAthena* Pawn, AActor* State)
+{
+    if ((VersionInfo.FortniteVersion < 2.0 && VersionInfo.FortniteVersion != 1.11) || VersionInfo.FortniteVersion >= 3.0 || !Pawn || !State)
+        return;
+    auto Offset = State->GetOffset("CharacterParts");
+    if (Offset == (uint32)-1) Offset = State->GetOffset("LocalCharacterParts");
+    if (Offset == (uint32)-1) return;
+    auto& Parts = GetFromOffset<const UObject*[6]>(State, Offset);
+    auto PartClass = FindClass("CustomCharacterPart");
+    if (!PartClass) return;
+    if (!Parts[0]) Parts[0] = StaticLoadObject(L"/Game/Characters/CharacterParts/Female/Medium/Heads/F_Med_Head1.F_Med_Head1", PartClass);
+    if (!Parts[1]) Parts[1] = StaticLoadObject(L"/Game/Characters/CharacterParts/Female/Medium/Bodies/F_Med_Soldier_01.F_Med_Soldier_01", PartClass);
+    if (!Parts[0] || !Parts[1]) return;
+    Pawn->PlayerState = State;
+    Pawn->OnRep_PlayerState();
+    for (uint8 Part = 0; Part < 6; ++Part)
+        if (Parts[Part]) Pawn->ServerChoosePart(Part, Parts[Part]);
+    UFortKismetLibrary::UpdatePlayerCustomCharacterPartsVisualization(State);
+    if (ApplyCharacterCustomization)
+        ((void (*)(AActor*, AFortPlayerPawnAthena*))ApplyCharacterCustomization)(State, Pawn);
+    if (auto SetHidden = Pawn->GetFunction("SetActorHiddenInGame"))
+        Pawn->Call<void>(SetHidden, false);
+    State->ForceNetUpdate();
+    Pawn->ForceNetUpdate();
 }

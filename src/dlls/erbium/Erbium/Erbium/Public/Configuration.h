@@ -5,6 +5,11 @@ struct FConfiguration
     static inline auto Playlist = L"/Game/Athena/Playlists/Playlist_DefaultSolo.Playlist_DefaultSolo";
     static inline auto MaxTickRate = 30;
     static inline auto bLateGame = false;
+    static inline bool bLateGameCenterSet = false;
+    static inline float LateGameCenterX = 0.f, LateGameCenterY = 0.f;
+    static inline bool bLateGameAdoptStormCenter = false, bLateGameCenterAdopted = false;
+    static inline int LateGameCenterVersion = 0;
+    static inline bool bLGV2 = true;
     static inline auto LateGameZone = 3;          // starting zone
     static inline auto bLateGameLongZone = false; // zone doesnt close for a long time
     static inline auto bEnableCheats = true;

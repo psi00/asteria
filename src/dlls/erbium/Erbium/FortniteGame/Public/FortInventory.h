@@ -15,7 +15,7 @@ struct FGuid
     int32 C;
     int32 D;
 
-    bool operator==(FGuid& _Rhs)
+    bool operator==(const FGuid& _Rhs) const
     {
         return A == _Rhs.A && B == _Rhs.B && C == _Rhs.C && D == _Rhs.D;
     }

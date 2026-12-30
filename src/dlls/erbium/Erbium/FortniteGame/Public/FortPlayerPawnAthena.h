@@ -140,6 +140,7 @@ public:
     DEFINE_FUNC(ServerThrowCarriedPlayer, void);
     DEFINE_FUNC(LocalThrowCarriedPlayer, void);
     DEFINE_FUNC(GetVehicleActor, AActor*);
+    static void RefreshSeasonTwoAppearance(AFortPlayerPawnAthena* Pawn, AActor* State);
 
     DefUHookOg(ServerHandlePickup_);
     DefUHookOg(ServerHandlePickupInfo);

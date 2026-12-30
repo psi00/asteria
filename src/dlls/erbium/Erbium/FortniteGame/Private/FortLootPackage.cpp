@@ -718,3 +718,9 @@ void UFortLootPackage::Hook()
     bDidntFind = true;
     return;
 }
+
+bool SyndicateInChapter2LootPool(const UObject* Item) { return true; }
+bool SyndicateVaultedThisSeason(const UObject* Item) { return false; }
+UObject* SyndicateClassicArPumpSwap(UObject* Item) { return Item; }
+
+UObject* SyndicateBatmanGrapnel() { return nullptr; }
