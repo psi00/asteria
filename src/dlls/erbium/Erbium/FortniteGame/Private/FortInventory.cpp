@@ -175,64 +175,64 @@ uint64_t ClearAbility_;
 void AFortInventory::RemoveWeaponAbilities(AActor* Weapon__Uncasted)
 {
     auto Weapon = (AFortWeapon*)Weapon__Uncasted;
-    auto ClearAbility = (void (*)(UAbilitySystemComponent*, FGameplayAbilitySpecHandle&))ClearAbility_;
-    auto PlayerController = (AFortPlayerControllerAthena*)((AFortPlayerPawnAthena*)Weapon->Instigator)->Controller;
-    if (!PlayerController)
+    if (!Weapon)
         return;
-    auto AbilitySystemComponent = PlayerController->PlayerState->AbilitySystemComponent;
 
-    if (Weapon->PrimaryAbilitySpecHandle.Handle != -1)
+    AFortPlayerControllerAthena* PlayerController = nullptr;
+    if (Weapon->Instigator)
     {
-        ClearAbility(AbilitySystemComponent, Weapon->PrimaryAbilitySpecHandle);
-        Weapon->PrimaryAbilitySpecHandle.Handle = -1;
+        if (auto Direct = Weapon->Instigator->Cast<AFortPlayerControllerAthena>())
+            PlayerController = Direct;
+        else if (auto Pawn = Weapon->Instigator->Cast<AFortPlayerPawnAthena>())
+            PlayerController = Pawn->Controller ? Pawn->Controller->Cast<AFortPlayerControllerAthena>() : nullptr;
     }
-    if (Weapon->SecondaryAbilitySpecHandle.Handle != -1)
+
+    auto PlayerState = PlayerController ? PlayerController->PlayerState : nullptr;
+    auto AbilitySystemComponent = PlayerState ? PlayerState->AbilitySystemComponent : nullptr;
+    auto ClearAbility = (void (*)(UAbilitySystemComponent*, FGameplayAbilitySpecHandle&))ClearAbility_;
+
+    if (AbilitySystemComponent && ClearAbility)
     {
-        ClearAbility(AbilitySystemComponent, Weapon->SecondaryAbilitySpecHandle);
-        Weapon->SecondaryAbilitySpecHandle.Handle = -1;
-    }
-    if (Weapon->ReloadAbilitySpecHandle.Handle != -1)
-    {
-        ClearAbility(AbilitySystemComponent, Weapon->ReloadAbilitySpecHandle);
-        Weapon->ReloadAbilitySpecHandle.Handle = -1;
-    }
-    if (Weapon->ImpactAbilitySpecHandle.Handle != -1)
-    {
-        ClearAbility(AbilitySystemComponent, Weapon->ImpactAbilitySpecHandle);
-        Weapon->ImpactAbilitySpecHandle.Handle = -1;
-    }
-    if (Weapon->EquippedAbilityHandles.Num())
-    {
-        for (int i = 0; i < Weapon->EquippedAbilityHandles.Num(); i++)
+        if (Weapon->HasPrimaryAbilitySpecHandle() && Weapon->PrimaryAbilitySpecHandle.Handle != -1)
         {
-            auto& Handle = Weapon->EquippedAbilityHandles.Get(i, FGameplayAbilitySpecHandle::Size());
-
-            if (IsBadReadPtr(&Handle)) // what
-                continue;
-
-            if (Handle.Handle != -1)
+            ClearAbility(AbilitySystemComponent, Weapon->PrimaryAbilitySpecHandle);
+            Weapon->PrimaryAbilitySpecHandle.Handle = -1;
+        }
+        if (Weapon->HasSecondaryAbilitySpecHandle() && Weapon->SecondaryAbilitySpecHandle.Handle != -1)
+        {
+            ClearAbility(AbilitySystemComponent, Weapon->SecondaryAbilitySpecHandle);
+            Weapon->SecondaryAbilitySpecHandle.Handle = -1;
+        }
+        if (Weapon->HasReloadAbilitySpecHandle() && Weapon->ReloadAbilitySpecHandle.Handle != -1)
+        {
+            ClearAbility(AbilitySystemComponent, Weapon->ReloadAbilitySpecHandle);
+            Weapon->ReloadAbilitySpecHandle.Handle = -1;
+        }
+        if (Weapon->HasImpactAbilitySpecHandle() && Weapon->ImpactAbilitySpecHandle.Handle != -1)
+        {
+            ClearAbility(AbilitySystemComponent, Weapon->ImpactAbilitySpecHandle);
+            Weapon->ImpactAbilitySpecHandle.Handle = -1;
+        }
+        if (Weapon->HasEquippedAbilityHandles() && Weapon->EquippedAbilityHandles.Num())
+        {
+            for (int i = 0; i < Weapon->EquippedAbilityHandles.Num(); i++)
             {
-                ClearAbility(AbilitySystemComponent, Handle);
+                auto& Handle = Weapon->EquippedAbilityHandles.Get(i, FGameplayAbilitySpecHandle::Size());
+
+                if (Handle.Handle != -1)
+                    ClearAbility(AbilitySystemComponent, Handle);
             }
         }
+    }
+    if (Weapon->HasEquippedAbilityHandles() && Weapon->EquippedAbilityHandles.Num())
+    {
+        // Weapon-side cleanup only: when the ASC/ClearAbility are unavailable the spec
+        // handles are dropped without clearing the underlying abilities (the weapon is
+        // being unequipped/destroyed anyway).
         Weapon->EquippedAbilityHandles.ResetNum();
     }
 
-    /*if (Weapon->WeaponData->EquippedAbilitySet)
-    {
-        bool bRemoved = false;
-        for (auto& [Key, Value] : *(TMap<FGuid, FFortAbilitySetHandle>*)& PlayerController->AppliedInGameModifierAbilitySetHandles)
-            if (Key == Weapon->ItemEntryGuid)
-            {
-                UFortKismetLibrary::UnequipFortAbilitySet(Value);
-                bRemoved = true;
-                break;
-            }
-
-        if (bRemoved)
-            PlayerController->ClientRemoveItemAbilitySet(Weapon->WeaponData->EquippedAbilitySet, Weapon->ItemEntryGuid);
-    }*/
-    if (Weapon->EquippedAbilitySetHandles.Num())
+    if (Weapon->HasEquippedAbilitySetHandles() && Weapon->EquippedAbilitySetHandles.Num())
     {
         for (int i = 0; i < Weapon->EquippedAbilitySetHandles.Num(); i++)
         {
@@ -241,7 +241,8 @@ void AFortInventory::RemoveWeaponAbilities(AActor* Weapon__Uncasted)
             UFortKismetLibrary::UnequipFortAbilitySet(Handle);
         }
 
-        PlayerController->AppliedInGameModifierAbilitySetHandles.Reset();
+        if (PlayerController && PlayerController->HasAppliedInGameModifierAbilitySetHandles())
+            PlayerController->AppliedInGameModifierAbilitySetHandles.Reset();
         Weapon->EquippedAbilitySetHandles.ResetNum();
     }
 }
