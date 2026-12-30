@@ -460,6 +460,7 @@ namespace SpectraBots
 
     inline std::vector<Bot> Bots;
     inline SyndicateSustain::Tuning SustainTuning(Bot& B);
+    inline int ArenaFarmPriority();
     // Early-game looting settings (BotLootPlan.h). Server-wide overrides (read once):
     //   TILTED_BOT_FREE_LOADOUT=1      old behaviour: starting supplies, first-zone gun grant, 400 materials each
     //   TILTED_BOT_EMERGENCY_GUN=1     last resort: an unarmed bot gets one gun after 180 s
@@ -478,6 +479,8 @@ namespace SpectraBots
         if(O.EmergencyOff)T.EmergencyGun=false;
         if(O.Mats>=0)T.StartMaterials=(std::clamp)(int(O.Mats),0,999);
         if(O.Time>0)T.MaxLootTime=(std::clamp)(O.Time,30.f,900.f);
+        const int ArenaPri=ArenaFarmPriority();
+        if(ArenaPri>=3)T.FinishPoiTime=0.f;else if(ArenaPri==2)T.FinishPoiTime=6.f;else if(ArenaPri==1)T.FinishPoiTime=15.f;
         (void)B;return T;
     }
     inline int MinimumFillBots=0;
@@ -2831,6 +2834,31 @@ namespace SpectraBots
     // Season 4 Playground: friends (or you alone) build and fight with respawns until the timer ends; one team left is not a win.
     inline bool PlaygroundMatch(){return std::wstring(FConfiguration::Playlist).find(L"/Playground/Playlist_Playground.")!=std::wstring::npos;}
     inline bool ArenaMatch(){static UWorld* W=nullptr;static bool Arena=false;auto Now=UWorld::GetWorld();if(Now!=W){W=Now;Arena=std::wstring(FConfiguration::Playlist).find(L"ShowdownAlt")!=std::wstring::npos;}return Arena;}
+    // How strongly bots should prioritise farming: 0 = normal BR, 1 = Arena low divisions,
+    // 2 = Arena mid divisions, 3 = high divisions / tournaments. Reads explicit env overrides
+    // first, then the division/tournament window the backend queues in arena-session.json.
+    inline int ArenaFarmPriority(){
+        static UWorld* CachedWorld=nullptr;static int Cached=0;auto World=UWorld::GetWorld();
+        if(World==CachedWorld)return Cached;
+        CachedWorld=World;Cached=0;
+        wchar_t WEnv[16]{};if(GetEnvironmentVariableW(L"TILTED_ARENA_TOURNAMENT",WEnv,16) && WEnv[0]==L'1'){Cached=3;return Cached;}
+        if(!ArenaMatch())return Cached;
+        Cached=1;
+        int Div=0;char V[16]{};if(GetEnvironmentVariableA("TILTED_ARENA_DIVISION",V,sizeof(V))){Div=atoi(V);}
+        else if(wchar_t Ready[32768]{};GetEnvironmentVariableW(L"TILTED_SERVER_READY_FILE",Ready,32768)){
+            std::wstring Path=Ready;auto Slash=Path.find_last_of(L"\\/");if(Slash!=std::wstring::npos){Path.resize(Slash+1);Path+=L"arena-session.json";
+                std::ifstream In(Path,std::ios::binary);std::string Text((std::istreambuf_iterator<char>(In)),{});
+                if(Text.find("Tournament")!=std::string::npos || Text.find("Cup")!=std::string::npos)Cached=3;
+                for(size_t Pos=Text.find("Division");Pos!=std::string::npos;Pos=Text.find("Division",Pos+8)){
+                    int D=atoi(Text.c_str()+Pos+8);if(D>Div)Div=D;}}
+        }
+        if(Cached>=3)return Cached;
+        if(Div>=8)Cached=3;else if(Div>=5)Cached=2;else if(Div>=1)Cached=1;
+        return Cached;
+    }
+    // 24.30 (Chapter 4 Season 2): standard BR cap is still 999 per type; Arena/competitive is 500.
+    // (The global 999 -> 500 reduction came in v24.40, after this build.)
+    inline int BotMaterialCap(){return ArenaFarmPriority()>0?500:999;}
     inline bool AllowedBotRarity(const UFortItemDefinition* Item)
     {
         if(!Item)return false;
@@ -5587,9 +5615,15 @@ namespace SpectraBots
         if(O.Heal>=0)T.HealThreshold=(std::clamp)(O.Heal,1.f,99.f);
         if(O.Shield>=0)T.MinShieldsBeforeFight=(std::clamp)(O.Shield,0.f,100.f);
         if(O.Mats>=0){T.TargetMaterialCount=(std::clamp)(int(O.Mats),0,2900);T.FarmUntil=(std::min)(2997,T.TargetMaterialCount+250);}
-        // Arena gets its own higher, per-type material plan: ~500 wood / 300 stone / 300 metal.
-        // Normal BR keeps the lighter total-target profile.
-        if(ArenaMatch() && O.Mats<0){T.TargetWood=500;T.TargetStone=300;T.TargetMetal=300;T.TargetMaterialCount=1100;T.FarmUntil=1100;}
+        // Arena gets its own higher, per-type material plan; higher divisions/tournaments farm harder.
+        // Normal BR keeps the lighter total-target profile (all bots still farm some).
+        const int ArenaPri=ArenaFarmPriority();
+        if(ArenaPri>0 && O.Mats<0){
+            T.TargetWood=500;T.TargetStone=300;T.TargetMetal=300;
+            if(ArenaPri==2){T.TargetStone=400;T.TargetMetal=400;}
+            else if(ArenaPri>=3){T.TargetStone=500;T.TargetMetal=500;}
+            T.TargetMaterialCount=T.TargetWood+T.TargetStone+T.TargetMetal;T.FarmUntil=T.TargetMaterialCount;
+        }
         // Phase 8: playstyle shifts heal/shield readiness. A cautious bot (defensive/passive) heals earlier and
         // tops shields more; an aggressive bot fights at lower health and bothers less with shields. Bounded so
         // no style heals constantly or refuses to heal. An explicit server override above still wins.
@@ -9593,8 +9627,11 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
             if(Type==1)Stack=&B.StoneBudget;else if(Type==2)Stack=&B.MetalBudget;else if(Type==0)Stack=&B.WoodBudget;
             else if(CN.find("Rock")!=std::string::npos || CN.find("Stone")!=std::string::npos || CN.find("Brick")!=std::string::npos)Stack=&B.StoneBudget;
             else if(CN.find("Metal")!=std::string::npos || CN.find("Car")!=std::string::npos)Stack=&B.MetalBudget;
-            // Bots start with 50 of each and build their stacks up over the match: 8/6 per hit plus UpdateMaterialIncome.
-            *Stack=(std::min)(500,*Stack+(B.Skill>=2?8:6));}
+            // Bots start with 50 of each and build their stacks up over the match: 8/6 per hit plus
+            // UpdateMaterialIncome. Arena has the historical 40% harvest boost and 500-per-type cap;
+            // 24.30 standard BR still has the 999 cap (v24.40 lowered that to 500).
+            int Gain=B.Skill>=2?8:6;if(ArenaFarmPriority()>0)Gain=(Gain*14+5)/10;
+            *Stack=(std::min)(BotMaterialCap(),*Stack+Gain);}
         float After=Obstacle->bActorIsBeingDestroyed?0.f:Wall->GetHealth();
         // (per-swing "wall health" lines removed to keep full-match logs small)
         if(After>=Before){B.Unbreakable.emplace_back(Obstacle);FinishHarvest(B);return false;}
@@ -10005,13 +10042,14 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
     }
 
     // Materials over time: on top of farming and eliminations, every landed bot gains each material at
-    // 0.6/s in the first circle, 0.35/s more per circle after that (about 2.7/s in the sixth), up to 500 of
-    // each (farming can still take a stack to 999).
+    // 0.6/s in the first circle, 0.35/s more per circle after that (about 2.7/s in the sixth), up to
+    // the mode's per-type cap (999 standard on 24.30, 500 Arena).
     inline void UpdateMaterialIncome(Bot& B,float DT){
         if(!B.bLanded || !B.StartMatsApplied)return;
         B.MatIncome+=DT*(.6f+.35f*float((std::max)(0,MatchCircle())));
         const int Whole=int(B.MatIncome);if(Whole<=0)return;B.MatIncome-=float(Whole);
-        for(int* Stack:{&B.WoodBudget,&B.StoneBudget,&B.MetalBudget})if(*Stack<500)*Stack=(std::min)(500,*Stack+Whole);
+        const int Cap=BotMaterialCap();
+        for(int* Stack:{&B.WoodBudget,&B.StoneBudget,&B.MetalBudget})if(*Stack<Cap)*Stack=(std::min)(Cap,*Stack+Whole);
     }
     // Combat lock (every season). Once a bot is in a fight - it sees an opponent within 4000, is shot at, or
     // is shooting - it stays in that fight for 10 s after the last contact, even while the opponent is behind
