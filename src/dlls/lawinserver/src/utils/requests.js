@@ -1,17 +1,11 @@
-const axios = require("axios");
-
-const getReqRaw = (url) => {
-    return axios.get(`${url}`, { responseType: "arraybuffer" });
+// Asteria is offline by default: the backend must never make outbound requests.
+// Callers catch a rejected request and fall back to their bundled local responses.
+function offlineError() {
+    return Promise.reject(new Error("offline: external requests are disabled"));
 }
 
 module.exports = {
-    downloadFromEpic: (path) => {
-        return getReqRaw(`https://download.epicgames.com${path}`);
-    },
-    getFromEpicCosmo: (path) => {
-        return getReqRaw(`https://cosmo.fdeb.live.use1a.on.epicgames.com${path}`);
-    },
-    getFromFortniteApi: (path) => {
-        return getReqRaw(`https://fortnite-api.com${path}`);
-    }
+    downloadFromEpic: offlineError,
+    getFromEpicCosmo: offlineError,
+    getFromFortniteApi: offlineError,
 };

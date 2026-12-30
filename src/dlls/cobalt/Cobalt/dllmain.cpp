@@ -27,14 +27,9 @@ int __cdecl EosCurlEasySetOptDetour(void* data, int tag, ...) {
     if (tag == 10002 /* CURLOPT_URL */ && value) {
         const char* raw = static_cast<const char*>(value);
         Uri uri = Uri::Parse(raw);
-        if (uri.Host.ends_with("ol.epicgames.com")
-            || uri.Host.ends_with("epicgames.dev")
-            || uri.Host.ends_with("ol.epicgames.net")
-            || uri.Host.ends_with(".akamaized.net")
-            || uri.Host.ends_with("on.epicgames.com")
-            || uri.Host.ends_with("game-social.epicgames.com")
-            || uri.Host.contains("superawesome.com")
-            || uri.Host.contains("ak.epicgames.com")) {
+        const bool isHttp = (uri.Protocol == "http" || uri.Protocol == "https" || uri.Protocol == "ws" || uri.Protocol == "wss");
+        const bool isLoopback = (uri.Host == "127.0.0.1" || uri.Host == "localhost" || uri.Host == "::1" || uri.Host == "[::1]");
+        if (isHttp && !uri.Host.empty() && !isLoopback) {
             rewritten = Uri::CreateUri(URL_PROTOCOL, URL_HOST, URL_PORT, uri.Path, uri.QueryString);
             value = const_cast<char*>(rewritten.c_str());
         }
