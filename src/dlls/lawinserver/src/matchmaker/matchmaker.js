@@ -55,9 +55,9 @@ function hostReadyFor(playlistPath) {
 
 async function waitForHost(ws) {
   const { ip, port } = hostConfig();
-  const wanted = playlists.getCurrent().path;
   let waiting = false;
   for (let i = 0; i < 360; i++) {
+    const wanted = playlists.getCurrent().path;
     if (hostReadyFor(wanted) && (await hostListening(ip, port))) return true;
     if (!waiting) {
       waiting = true;

@@ -48,6 +48,7 @@ const known = {
 
 const defaultPlaylist = known.playlist_defaultsolo;
 let current = defaultPlaylist;
+let launcherMode = null;
 
 function normalizeToken(raw) {
   let value = String(raw || "").trim();
@@ -87,7 +88,7 @@ function requestPath() {
   return path.join(serverDir, "playlist.request");
 }
 
-function writeRequest(playlist) {
+function writeRequestInternal(playlist) {
   try {
     fs.mkdirSync(serverDir, { recursive: true });
     const dest = requestPath();
@@ -108,15 +109,35 @@ function writeRequest(playlist) {
   }
 }
 
-function setFromBucket(bucketId) {
-  const playlist = resolve(bucketId);
+function selectFromLauncher(raw, apply = true) {
+  const playlist = resolve(raw);
+  launcherMode = playlist;
   current = playlist;
-  writeRequest(playlist);
+  if (apply) writeRequest(playlist);
   return playlist;
+}
+
+function handleTicket(bucketId) {
+  const incoming = resolve(bucketId);
+  let chosen = incoming;
+  // The in-game picker can lag behind or default to Solo. Keep the launcher's
+  // non-solo choice when the client ticket still says the default Solo playlist.
+  if (launcherMode && incoming.token === "playlist_defaultsolo" && launcherMode.token !== "playlist_defaultsolo") {
+    chosen = launcherMode;
+  } else {
+    launcherMode = incoming;
+  }
+  current = chosen;
+  writeRequest(chosen);
+  return chosen;
 }
 
 function getCurrent() {
   return current;
 }
 
-module.exports = { resolve, setFromBucket, getCurrent, requestPath };
+function writeRequest(playlist) {
+  return writeRequestInternal(playlist);
+}
+
+module.exports = { resolve, selectFromLauncher, handleTicket, getCurrent, writeRequest, requestPath };

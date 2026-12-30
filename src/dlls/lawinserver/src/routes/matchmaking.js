@@ -16,7 +16,7 @@ express.get("/fortnite/api/matchmaking/session/findPlayer/*", async (req, res) =
 
 express.get("/fortnite/api/game/v2/matchmakingservice/ticket/player/*", async (req, res) => {
     currentbuildUniqueId = String(req.query.bucketId || "").split(":")[0];
-    playlists.setFromBucket(req.query.bucketId || req.query.playlist);
+    playlists.handleTicket(req.query.bucketId || req.query.playlist);
 
     res.json({
         "serviceUrl": "ws://127.0.0.1",

@@ -13,6 +13,7 @@ const userName = el("userName");
 const userList = el("userList");
 const selectedUser = el("selectedUser");
 const playStatus = el("playStatus");
+const playlistSel = el("playlistSel");
 const errorBox = el("error");
 const logBox = el("log");
 
@@ -29,6 +30,7 @@ function setBusy(value, label) {
     "saveDlls",
     "setupBtn",
     "createUser",
+    "playlistSel",
     "playBtn",
     "stopBtn",
   ]) {
@@ -83,6 +85,9 @@ function render(s) {
     `node: ${s.node_exe} | HTTP port: ${s.port} | game port: ${s.game_port}`;
 
   selectedUser.textContent = s.selected_user || "none";
+  if (s.playlist_id && playlistSel.value !== s.playlist_id) {
+    playlistSel.value = s.playlist_id;
+  }
 
   userList.innerHTML = "";
   for (const name of s.users) {
@@ -121,6 +126,7 @@ function render(s) {
     playStatus.textContent = parts;
   }
 
+  el("playlistSel").disabled = busy;
   el("playBtn").disabled = busy || s.session_running;
   el("stopBtn").disabled = busy || !s.session_running;
 
@@ -183,7 +189,9 @@ userName.addEventListener("keydown", (e) => {
   if (e.key === "Enter") el("createUser").click();
 });
 
-el("playBtn").onclick = () => call("play", {}, "starting backend, host and game...");
+playlistSel.onchange = () =>
+  call("set_playlist", { playlistId: playlistSel.value }, `selecting ${playlistSel.options[playlistSel.selectedIndex].text}...`);
+el("playBtn").onclick = () => call("play", {}, "starting backend, host and game for selected mode...");
 el("stopBtn").onclick = () => call("stop", {}, "stopping all services...");
 
 refresh();
