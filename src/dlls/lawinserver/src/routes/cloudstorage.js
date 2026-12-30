@@ -59,7 +59,7 @@ express.get("/fortnite/api/cloudstorage/system/:file", async (req, res) => {
 
         // Fixes kicks ingame on higher versions
         if (req.params.file === "DefaultEngine.ini" && memory.season >= 23) {
-            ParsedFile += "\n[ConsoleVariables]\nnet.AllowEncryption=0\n";
+            ParsedFile += "\n[ConsoleVariables]\nnet.AllowEncryption=0\nFortMatchmakingV2.ContentBeaconFailureCancelsMatchmaking=0\nFort.ShutdownWhenContentBeaconFails=0\nFortMatchmakingV2.EnableContentBeacon=0\n";
         }
 
         // This hotfix on versions > 19.30 would cause player to be unable to go back to BR from STW

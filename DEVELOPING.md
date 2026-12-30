@@ -2,8 +2,8 @@
 
 Asteria is in early development. The current launcher is a small Tauri demo UI
 (`src-tauri/` + `src/ui/`) that manages local users, sets up the vendored LawinServer
-backend (`src/dlls/lawinserver/`) and starts/stops it. It does not launch the game
-client yet.
+backend (`src/dlls/lawinserver/`), starts it, launches a headless Erbium host and starts
+the 24.30 game client with Cobalt injected.
 
 ## Stack
 
@@ -38,15 +38,22 @@ only used by the Node backend (`src/dlls/lawinserver`) to install its dependenci
 
 Demo flow:
 
-1. Confirm the backend source dir points at `src/dlls/lawinserver` (auto-detected).
-2. Create a user.
-3. Click **Setup backend** (copies the backend to `%APPDATA%\Asteria\backend`, installs
+1. Set **Game dir** to the extracted 24.30 build root (contains `FortniteGame` and `Engine`).
+2. Set **DLLs dir** to a folder containing `Erbium.dll` and `cobalt.dll` (optional client
+   DLLs such as `ErbiumClient.dll`, `SyndicateClient.dll`, `SyndicatePadAssist.dll`,
+   `SyndicateConsoleRecovery.dll`, `SyndicateMenu.dll` are injected if present).
+3. Confirm the backend source dir points at `src/dlls/lawinserver` (auto-detected).
+4. Create a user.
+5. Click **Setup backend** (copies the backend to `%APPDATA%\Asteria\backend`, installs
    npm dependencies and writes `Config/config.ini` with the selected display name).
-4. Click **Play** to start LawinServer on `127.0.0.1:3551` (its built-in XMPP/matchmaker
-   listens on port 80). **Stop** kills the process.
+6. Click **Play**: starts LawinServer on `127.0.0.1:3551` (its built-in XMPP/matchmaker
+   listens on port 80), starts a headless host, injects `Erbium.dll` after the frontend
+   loads and waits for game port 7777, then starts the client, injects `cobalt.dll` while
+   suspended and resumes it. **Stop** kills every child process; closing the game does too.
 
-The demo stores its config in `%APPDATA%\Asteria\config.json`. Frontend changes require
-a rebuild because the UI is embedded at compile time.
+The demo stores its config in `%APPDATA%\Asteria\config.json` and session logs under
+`%APPDATA%\Asteria\logs\`. Frontend changes require a rebuild because the UI is embedded
+at compile time.
 
 ## Repository notes
 

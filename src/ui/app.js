@@ -2,8 +2,12 @@ const invoke = window.__TAURI__.core.invoke;
 
 const el = (id) => document.getElementById(id);
 const sourceDir = el("sourceDir");
+const gameDir = el("gameDir");
+const dllsDir = el("dllsDir");
 const forceInstall = el("forceInstall");
 const backendStatus = el("backendStatus");
+const gameStatus = el("gameStatus");
+const dllStatus = el("dllStatus");
 const runtimeDir = el("runtimeDir");
 const userName = el("userName");
 const userList = el("userList");
@@ -12,14 +16,22 @@ const playStatus = el("playStatus");
 const errorBox = el("error");
 const logBox = el("log");
 
+const touched = { sourceDir: false, gameDir: false, dllsDir: false };
 let state = null;
 let busy = false;
-let sourceTouched = false;
 let lastLogCount = -1;
 
 function setBusy(value, label) {
   busy = value;
-  for (const id of ["saveSource", "setupBtn", "createUser", "playBtn", "stopBtn"]) {
+  for (const id of [
+    "saveSource",
+    "saveGame",
+    "saveDlls",
+    "setupBtn",
+    "createUser",
+    "playBtn",
+    "stopBtn",
+  ]) {
     el(id).disabled = value;
   }
   if (label) playStatus.textContent = label;
@@ -45,10 +57,26 @@ async function call(fn, args, busyLabel) {
 
 function render(s) {
   state = s;
-  if (!sourceTouched || document.activeElement !== sourceDir) {
+  if (!touched.sourceDir || document.activeElement !== sourceDir) {
     sourceDir.value = s.source_dir || "";
   }
+  if (!touched.gameDir || document.activeElement !== gameDir) {
+    gameDir.value = s.game_dir || "";
+  }
+  if (!touched.dllsDir || document.activeElement !== dllsDir) {
+    dllsDir.value = s.dlls_dir || "";
+  }
   runtimeDir.textContent = s.runtime_dir || "(none)";
+
+  gameStatus.textContent = s.game_ok
+    ? "game exe: ok"
+    : "game exe: missing (set the folder containing FortniteGame and Engine)";
+
+  const missing = s.dlls_missing && s.dlls_missing.length ? ` — missing: ${s.dlls_missing.join(", ")}` : "";
+  dllStatus.textContent = s.dlls_ok
+    ? "required DLLs: ok (Erbium.dll, cobalt.dll; optional client DLLs auto-loaded if present)"
+    : `required DLLs: missing${missing}`;
+
   backendStatus.textContent =
     `source: ${s.source_ok ? "ok" : "missing"} | runtime: ${s.runtime_ok ? "ok" : "not set up"}` +
     ` | deps: ${s.deps_installed ? "installed" : "missing"} | config: ${s.configured ? "present" : "missing"}\n` +
@@ -80,18 +108,21 @@ function render(s) {
     userList.appendChild(li);
   }
 
-  if (s.running && s.ready) {
-    playStatus.textContent = `backend running and ready on http://127.0.0.1:${s.port}`;
-  } else if (s.running) {
-    playStatus.textContent = `backend starting (port ${s.port})...`;
+  const parts = [
+    `backend: ${s.backend_running ? (s.ready ? "ready" : "starting") : "stopped"}`,
+    `host: ${s.host_running ? "running" : "stopped"}`,
+    `game: ${s.game_running ? "running" : "stopped"}`,
+  ].join(" | ");
+  if (s.session_running) {
+    playStatus.textContent = parts;
   } else if (s.port_open) {
-    playStatus.textContent = `backend not started by launcher; port ${s.port} is in use`;
+    playStatus.textContent = `${parts} | port ${s.port} is in use by another process`;
   } else {
-    playStatus.textContent = "backend stopped";
+    playStatus.textContent = parts;
   }
 
-  el("playBtn").disabled = busy || s.running;
-  el("stopBtn").disabled = busy || !s.running;
+  el("playBtn").disabled = busy || s.session_running;
+  el("stopBtn").disabled = busy || !s.session_running;
 
   if (s.logs.length !== lastLogCount) {
     lastLogCount = s.logs.length;
@@ -111,11 +142,27 @@ async function refresh() {
 }
 
 el("saveSource").onclick = () => {
-  sourceTouched = false;
+  touched.sourceDir = false;
   call("set_source_dir", { path: sourceDir.value }, "saving backend path...");
 };
 sourceDir.addEventListener("input", () => {
-  sourceTouched = true;
+  touched.sourceDir = true;
+});
+
+el("saveGame").onclick = () => {
+  touched.gameDir = false;
+  call("set_game_dir", { path: gameDir.value }, "saving game path...");
+};
+gameDir.addEventListener("input", () => {
+  touched.gameDir = true;
+});
+
+el("saveDlls").onclick = () => {
+  touched.dllsDir = false;
+  call("set_dlls_dir", { path: dllsDir.value }, "saving dlls path...");
+};
+dllsDir.addEventListener("input", () => {
+  touched.dllsDir = true;
 });
 
 el("setupBtn").onclick = () =>
@@ -136,8 +183,8 @@ userName.addEventListener("keydown", (e) => {
   if (e.key === "Enter") el("createUser").click();
 });
 
-el("playBtn").onclick = () => call("play", {}, "starting backend...");
-el("stopBtn").onclick = () => call("stop", {}, "stopping backend...");
+el("playBtn").onclick = () => call("play", {}, "starting backend, host and game...");
+el("stopBtn").onclick = () => call("stop", {}, "stopping all services...");
 
 refresh();
 setInterval(() => {
