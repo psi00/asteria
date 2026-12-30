@@ -7321,6 +7321,51 @@ namespace SpectraBots
         LogKillFeed("knock",Victim,Killer,Cause,Value);
     }
 
+    // 24.30 routes the bottom-left elimination feed through the per-controller
+    // FortControllerComponent_EliminationFeed batch RPC. Bot deaths only update
+    // the victim's DeathInfo, so bot-vs-bot eliminations never reached the human
+    // client's feed. Queue the same native message the game queues for players.
+    inline void QueueEliminationFeed(AFortPlayerStateAthena* Victim,AFortPlayerStateAthena* Killer)
+    {
+        if(!Victim)return;
+        auto World=UWorld::GetWorld();
+        auto Net=World?(UNetDriver*)World->NetDriver:nullptr;
+        if(!Net)return;
+        auto FeedClass=FindClass("FortControllerComponent_EliminationFeed");
+        for(auto Conn:Net->ClientConnections){
+            auto PC=Conn?(AFortPlayerControllerAthena*)Conn->PlayerController:nullptr;
+            auto PS=PC?(AFortPlayerStateAthena*)PC->PlayerState:nullptr;
+            if(!PC || !PS)continue;
+            if(PS->HasbIsABot() && PS->bIsABot)continue;
+            UObject* Comp=FeedClass?PC->GetComponentByClass(FeedClass):nullptr;
+            auto Fn=Comp?Comp->GetFunction("AddMessageToQueue"):nullptr;
+            if(!Fn){
+                static int Missing=0;
+                if(Missing++<4){char L[220];snprintf(L,sizeof(L),"killfeed: feed component missing pc=%p comp=%p fn=%p class=%p\n",(void*)PC,(void*)Comp,(void*)Fn,(void*)FeedClass);AppendBotLog(L);}
+                continue;
+            }
+            auto Params=Fn->GetParamsNamed();
+            std::vector<uint8> Data(Params.Size,0);
+            bool Wrote=false;
+            for(auto& P:Params.NameOffsetMap){
+                if((P.PropertyFlags&0x400) || P.Offset+P.ElementSize>Data.size() || P.ElementSize!=sizeof(void*))continue;
+                if(P.Name=="PlayerStateMessage"){memcpy(Data.data()+P.Offset,&Victim,sizeof(void*));Wrote=true;}
+                else if(P.Name=="EliminationFeedDevice"){void* None=nullptr;memcpy(Data.data()+P.Offset,&None,sizeof(void*));}
+            }
+            if(!Wrote){
+                // Fallback if a build renames parameters: use the last object parameter.
+                const SDK::UFunction::ParamNamed* Last=nullptr;
+                for(auto& P:Params.NameOffsetMap)if(!(P.PropertyFlags&0x400) && P.ElementSize==sizeof(void*) && P.Offset+sizeof(void*)<=Data.size())Last=&P;
+                if(Last){memcpy(Data.data()+Last->Offset,&Victim,sizeof(void*));Wrote=true;}
+            }
+            if(!Wrote)continue;
+            static int Logged=0;
+            if(Logged<4){++Logged;char L[240];snprintf(L,sizeof(L),"killfeed: queue feed victim=%p killer=%p comp=%s params=%u size=%u\n",(void*)Victim,(void*)Killer,Comp->Class?Comp->Class->Name.ToString().c_str():"?",unsigned(Params.NameOffsetMap.size()),unsigned(Params.Size));AppendBotLog(L);}
+            Comp->ProcessEvent(Fn,Data.data());
+            PC->ForceNetUpdate();
+        }
+    }
+
     inline void FinishElimination(Bot& B, AFortPlayerStateAthena* Killer, AFortPlayerPawnAthena* KillerPawn, bool Storm=false)
     {
         if (B.Eliminated) return;
@@ -7382,6 +7427,7 @@ namespace SpectraBots
             auto Value=DeathCauseValue(Cause);
             if(Value>=0)Info.DeathCause=uint8(Value);
             if (FDeathInfo::HasKiller()) Info.Killer = Killer;
+            if (FDeathInfo::HasDowner()) Info.Downer = Killer;
             if (FDeathInfo::HasFinisherOrDowner()) Info.FinisherOrDowner = Killer ? Killer : Victim;
             if (FDeathInfo::HasDeathLocation() && B.Pawn) Info.DeathLocation = B.Pawn->K2_GetActorLocation();
             if (FDeathInfo::HasDistance() && B.Pawn && KillerPawn) Info.Distance = B.Pawn->GetDistanceTo(KillerPawn);
@@ -7389,6 +7435,7 @@ namespace SpectraBots
             if (FDeathInfo::HasbInitialized()) Info.bInitialized = true;
             Victim->OnRep_DeathInfo();
             LogKillFeed("elimination",Victim,Killer,Cause,Value);
+            if(!(Killer && HumanControllerFor(Killer)))QueueEliminationFeed(Victim,Killer);
         }
         if (Victim->HasPlace()) { Victim->Place = GS->PlayersLeft; Victim->OnRep_Place(); }
         if (Killer && Killer != Victim && Killer->TeamIndex != Victim->TeamIndex)
