@@ -11,7 +11,7 @@ Report privately via GitHub Security Advisories on this repository
 vulnerability.
 
 Include affected component, reproduction steps, impact, and any suggested fix.
-We aim to acknowledge within 7 days.
+We aim to acknowledge within 14 days.
 
 ## Scope notes
 
