@@ -9063,7 +9063,15 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         static UObject* Legacy=nullptr;static bool TriedLegacy=false;
         if(!TriedLegacy){TriedLegacy=true;Legacy=(UObject*)LoadBotAsset(L"/Game/Animation/Game/MainPlayer/Montages/Melee/PlayerMeleeCombo.PlayerMeleeCombo",FindClass("AnimMontage"));}
         if(IsMontage(Legacy))return Legacy;
-        return FindLoadedMontage({"pickaxeharvest","pickaxe_harvest","meleecombo","meleeattack","playerharvest","harvesting"});
+        // Rate-limit the object-array fallback: scanning every swing hitches when
+        // no montage property resolves (e.g. a missing/renamed item definition).
+        static UObject* LoadedFallback=nullptr;
+        static ULONGLONG NextLoadedScan=0;
+        if(!LoadedFallback && GetTickCount64()>=NextLoadedScan){
+            NextLoadedScan=GetTickCount64()+5000;
+            LoadedFallback=FindLoadedMontage({"pickaxeharvest","pickaxe_harvest","meleecombo","meleeattack","playerharvest","harvesting"});
+        }
+        return IsMontage(LoadedFallback)?LoadedFallback:nullptr;
     }
     inline void ReplicateHarvestSwing(Bot& B) {
         if(!SharedBotSeason())return;
