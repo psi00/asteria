@@ -927,6 +927,72 @@ fn resolve_dlls_dir(cfg: &Config) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+#[cfg(windows)]
+fn mute_host_audio(app: AppHandle, pid: u32) {
+    use windows::core::Interface;
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IAudioSessionControl2, IAudioSessionManager2,
+        IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let state = app.state::<AppState>();
+    let enumerator: IMMDeviceEnumerator =
+        match unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) } {
+            Ok(e) => e,
+            Err(e) => {
+                log_line(&state, format!("host: audio mute unavailable: {e}"));
+                unsafe { CoUninitialize() };
+                return;
+            }
+        };
+    let mut logged = false;
+    let mut error_logged = false;
+    while inject::process_alive(pid) {
+        let result: windows::core::Result<bool> = (|| unsafe {
+            let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+            let sessions = manager.GetSessionEnumerator()?;
+            let count = sessions.GetCount()?;
+            for i in 0..count {
+                let control = sessions.GetSession(i)?;
+                let control2: IAudioSessionControl2 = control.cast()?;
+                if control2.GetProcessId().unwrap_or(0) == pid {
+                    let volume: ISimpleAudioVolume = control.cast()?;
+                    volume.SetMute(true, std::ptr::null())?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        match result {
+            Ok(true) => {
+                if !logged {
+                    log_line(&state, "host: muted host audio session");
+                    logged = true;
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                if !error_logged {
+                    log_line(&state, format!("host: audio mute failed: {e}"));
+                    error_logged = true;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(400));
+    }
+    unsafe { CoUninitialize() };
+}
+
+#[cfg(not(windows))]
+fn mute_host_audio(_app: AppHandle, _pid: u32) {}
+
 fn launch_session(
     app: &AppHandle,
     state: &AppState,
@@ -1053,6 +1119,8 @@ fn launch_session(
         stop_all_children(state);
         return Err("host resume failed".into());
     }
+    let mute_app = app.clone();
+    thread::spawn(move || mute_host_audio(mute_app, host_pid));
     let host_app = app.clone();
     let host_dlls = dlls.to_path_buf();
     let host_cfg = cfg.clone();
