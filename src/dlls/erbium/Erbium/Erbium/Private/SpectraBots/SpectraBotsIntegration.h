@@ -237,14 +237,33 @@ namespace SpectraBots
         static int Known=-1;
         if(Known>=0 && Known<3)return Layouts[Known];
         int Total=Arr.Num();
-        if(Total<=0 || Total>64)return Layouts[0];
+        int Max=Arr.Max();
+        if(Total<=0 || Total>64 || Max<Total || Max>4096)return Layouts[0];
+        int LiveStride=FSoftObjectPtr::Stride();
+        if(LiveStride<0x10 || LiveStride>0x40)LiveStride=Layouts[0].Stride;
+        auto LayoutEnd=[](const BotSoftPartLayout& L)->size_t{
+            size_t End=size_t(L.PkgOff)+sizeof(FName);
+            if(L.AssetOff>=0)End=(std::max)(End,size_t(L.AssetOff)+sizeof(FName));
+            if(L.SubOff>=0)End=(std::max)(End,size_t(L.SubOff)+sizeof(FString));
+            return End;
+        };
+        auto Fits=[&](const BotSoftPartLayout& L)->bool{
+            size_t End=LayoutEnd(L);
+            // Never walk a candidate stride wider than the live element stride,
+            // and keep the whole entry inside the live array allocation.
+            if(L.Stride<=0 || L.Stride>LiveStride || End>size_t(L.Stride))return false;
+            size_t Alloc=size_t(Max)*size_t(LiveStride);
+            return size_t(Total-1)*size_t(L.Stride)+End<=Alloc;
+        };
         const uint8* Base=(const uint8*)&Arr.Get(0,1);
-        int Best=0,BestScore=-1;
+        int Best=-1,BestScore=-1;
         for(int L=0;L<3;++L){
             const auto& Layout=Layouts[L];
+            if(!Fits(Layout))continue;
             int Score=0;
             for(int I=0;I<Total;++I){
                 const uint8* Entry=Base+I*Layout.Stride;
+                if(IsBadReadPtr(Entry,LayoutEnd(Layout)))continue;
                 int32 Index=0,Serial=0;
                 memcpy(&Index,Entry,4);memcpy(&Serial,Entry+4,4);
                 if(Index>=0 && Index<TUObjectArray::Num() && Serial!=0){
@@ -256,7 +275,11 @@ namespace SpectraBots
             }
             if(Score>BestScore){BestScore=Score;Best=L;}
         }
-        if(Total>=2 && BestScore>0)Known=Best;
+        if(Best<0){
+            for(int L=0;L<3;++L)if(Fits(Layouts[L])){Best=L;break;}
+            if(Best<0)Best=0;
+        }
+        if(Total>=2 && BestScore>0 && Fits(Layouts[Best]))Known=Best;
         return Layouts[Best];
     }
     inline int ResolveCharacterPartArray(TArray<TSoftObjectPtr<UCustomCharacterPart>>& Arr,const UObject* (&Parts)[BotMaxPartSlots],int& OutStride,bool bLog,const char* Source)

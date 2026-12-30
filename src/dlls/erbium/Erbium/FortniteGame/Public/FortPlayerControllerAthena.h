@@ -23,19 +23,26 @@ inline const FSyndicateCharacterPartSlots& SyndicateCharacterPartSlots()
     static const FSyndicateCharacterPartSlots Slots = []
     {
         FSyndicateCharacterPartSlots S;
+        // Fallbacks follow the build's known enum order even if the live enum
+        // lookup fails: 23+ added Hat/MiscOrTail/Gameplay slots (Body=2, Backpack=4).
+        if (VersionInfo.FortniteVersion >= 23)
+        {
+            S.Hat = 1; S.Body = 2; S.MiscOrTail = 3;
+            S.Backpack = 4; S.Gameplay = 5; S.Face = 6; S.NumTypes = 7;
+        }
         if (auto E = SDK::FindEnum("EFortCustomPartType"))
         {
             auto V = [&](const char* Name, int Fallback) {
                 int64 Value = E->GetValue(Name);
                 return Value >= 0 && Value < 8 ? int(Value) : Fallback;
             };
-            S.Head = V("Head", 0);
-            S.Hat = V("Hat", 2);
-            S.Body = V("Body", 1);
-            S.MiscOrTail = V("MiscOrTail", -1);
-            S.Backpack = V("Backpack", 3);
-            S.Gameplay = V("Gameplay", -1);
-            S.Face = V("Face", 5);
+            S.Head = V("Head", S.Head);
+            S.Hat = V("Hat", S.Hat);
+            S.Body = V("Body", S.Body);
+            S.MiscOrTail = V("MiscOrTail", S.MiscOrTail);
+            S.Backpack = V("Backpack", S.Backpack);
+            S.Gameplay = V("Gameplay", S.Gameplay);
+            S.Face = V("Face", S.Face);
             int MaxSlot = S.Head;
             for (int Value : {S.Head, S.Hat, S.Body, S.MiscOrTail, S.Backpack, S.Gameplay, S.Face})
                 if (Value > MaxSlot) MaxSlot = Value;
