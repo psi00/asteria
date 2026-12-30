@@ -4733,10 +4733,12 @@ namespace SpectraBots
         // Asked for often: a full loot-table scan per call made Season 6+ servers drop
         // to ~9 ticks per second, so scans are limited to one every 5 seconds.
         // Loot entries only resolve once their items are loaded, so keep topping the
-        // pool up until three walks in a row add nothing.
+        // pool up every 5 seconds until it is well filled. 24.30 has no 12-gun cap and
+        // stops once three walks in a row add nothing.
         static std::vector<const UFortWeaponItemDefinition*> Pool;
         static ULONGLONG NextScan=0;static int Stable=0;
-        if(Stable>=3 || GetTickCount64()<NextScan)return Pool;
+        const bool Is2430=SyndicateIs2430Patch(VersionInfo.FortniteVersion);
+        if((Is2430 ? Stable>=3 : Pool.size()>=12) || GetTickCount64()<NextScan)return Pool;
         NextScan=GetTickCount64()+5000;
         const size_t Before=Pool.size();
         for(auto& Group:LootPackageMap)for(auto Entry:Group.second) {
@@ -4753,12 +4755,12 @@ namespace SpectraBots
             if(NewBotSeason() && !NewSeasonBotGunName(Name))continue;
             if(std::find(Pool.begin(),Pool.end(),Gun)==Pool.end())Pool.push_back(Gun);
         }
-        Stable=Pool.size()==Before && !Pool.empty()?Stable+1:0;
+        if(Is2430)Stable=Pool.size()==Before && !Pool.empty()?Stable+1:0;
         if(Pool.size()!=Before){char L[96];snprintf(L,sizeof(L),"loot: bot gun pool has %d weapons\n",int(Pool.size()));AppendBotLog(L);}
         return Pool;
     }
-    // Every gun of this season's loot table the bots can use (same filters as BotLootGuns),
-    // for the backup loadout: all shotguns and ARs/SMGs at every rarity this season has.
+    // Every gun of this season's loot table the bots can use (same filters as BotLootGuns, without its
+    // 12-gun cap), for the backup loadout: all shotguns and ARs/SMGs at every rarity this season has.
     // Rescanned at most every 10 s while it keeps growing (loot entries resolve as items load).
     inline const std::vector<const UFortWeaponItemDefinition*>& SeasonBackupGuns()
     {

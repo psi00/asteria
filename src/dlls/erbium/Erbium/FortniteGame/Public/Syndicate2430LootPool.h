@@ -1,4 +1,5 @@
 #pragma once
+#include <initializer_list>
 #include <string_view>
 
 // Chapter 4: Season 2 (24.30, MEGA) Battle Royale loot pool.
@@ -109,12 +110,13 @@ inline bool Syndicate2430LootType(std::string_view Name)
 }
 
 // Standard groups (chests, floor loot, ammo boxes, vending, llamas, fishing/food/forage containers,
-// POI rewards and animal drops) use only the standard pool. Special POI/boss/event/vault groups
-// additionally allow the explicit 24.30 special items. Everything else is rejected.
+// POI rewards and animal drops) use only the standard pool. Special 24.30 items are allowed only
+// in the specific boss/vault/event tables that own them. Everything else is rejected.
 inline bool Syndicate2430StandardLootGroup(std::string_view Group)
 {
     static constexpr std::string_view Prefixes[] = {
-        "Loot_Apollo", "Loot_AthenaTreasure", "Loot_AthenaFloorLoot", "Loot_AthenaAmmo",
+        "Loot_ApolloAmmoBox_Rare", "Loot_ApolloRodBox", "Loot_ApolloTreasure_Rare",
+        "Loot_AthenaTreasure", "Loot_AthenaFloorLoot", "Loot_AthenaAmmo",
         "Loot_AthenaLlama", "Loot_AthenaIceBox", "Loot_CoolerBox", "Loot_FoodBox_",
         "Loot_AthenaWad", "Loot_AthenaFlopper", "Loot_AthenaVending",
         "Loot_AthenaSupplyDrop", "Loot_AthenaSCM", "Loot_AthenaTest",
@@ -127,13 +129,54 @@ inline bool Syndicate2430StandardLootGroup(std::string_view Group)
     return Group == "Loot_AI_Llama_Flee";
 }
 
-inline bool Syndicate2430LootAllowed(std::string_view Name, bool Standard)
+inline bool Syndicate2430GroupIn(std::string_view Group, std::initializer_list<std::string_view> Groups)
+{
+    for (auto Candidate : Groups)
+        if (Group == Candidate)
+            return true;
+    return false;
+}
+
+// 24.30 special items are valid only in the exact tables that roll them; stale/old event,
+// vault or boss tables carrying a leftover positive row must not drop them.
+inline bool Syndicate2430SpecialAllowed(std::string_view Group, std::string_view Name)
+{
+    if (Syndicate2430StandardLootGroup(Group))
+        return false;
+    if (Name == "AGID_MMObj_BunkerKeycard" || Name == "WID_Assault_Radical_CoreAR_Athena_UR_CloneBoss")
+        return Group == "Loot_Boss_CloneBunker";
+    if (Name == "WID_Athena_Galileo_Lobster_Realm")
+        return Group == "Loot_Boss_Realm";
+    if (Name == "WID_Assault_PastaRipper_Athena_MMObj")
+        return Group.rfind("Loot_MMO_ClaimPOI_", 0) == 0;
+    if (Name == "Athena_PurpleStuff")
+        return Group == "Loot_MMO_Bunker_FloorLoot_SlurpJuice"
+            || Group.rfind("Loot_MMO_ChestCache_", 0) == 0
+            || Group.rfind("Loot_MMO_ClaimPOI_", 0) == 0;
+    if (Name == "WID_Shotgun_RadicalPump_Athena_UR")
+        return Group == "Loot_MMO_Bunker_FloorLoot_MythicWep";
+    if (Name == "AGID_WaffleTruck_Rocket_Slurp")
+        return Syndicate2430GroupIn(Group, {"LTG_Vend_Malfunction", "Loot_AI_Llama_Eliminated", "Loot_DisplayCase_Exotics"});
+    if (Name == "WID_Assault_MusterScoped_Athena_EX")
+        return Syndicate2430GroupIn(Group, {"LTG_NPC_Item_S24_HeistedExplosiveRedEye", "LTG_Vend_Malfunction", "Loot_DisplayCase_Exotics"});
+    if (Name == "WID_Athena_SMG_Slap_X" || Name == "WID_Shotgun_Stack_Athena_X")
+        return Syndicate2430GroupIn(Group, {"LTG_Vend_Malfunction", "Loot_DisplayCase_Exotics"});
+    if (Name == "WID_SMG_MusterQuick_Athena_ZeroX")
+        return Syndicate2430GroupIn(Group, {"LTG_NPC_Item_S24_HeistedBlinkMagSMG", "LTG_Vend_Malfunction", "Loot_DisplayCase_Exotics"});
+    if (Name == "WID_Shotgun_Breach_Athena_X")
+        return Syndicate2430GroupIn(Group, {"LTG_NPC_Item_S24_HeistedBreacherShotgun", "LTG_Vend_Malfunction", "Loot_DisplayCase_Exotics"});
+    if (Name == "WID_WaffleTruck_Sniper_DragonBreath")
+        return Syndicate2430GroupIn(Group, {"LTG_NPC_Item_S24_DragonBreathSniper", "LTG_Vend_Malfunction", "Loot_DisplayCase_Exotics"});
+    return false;
+}
+
+inline bool Syndicate2430LootAllowed(std::string_view Name, std::string_view Group)
 {
     if (!Syndicate2430LootType(Name))
         return true; // ammo, resources, other non-item table rows
     if (Syndicate2430LootPoolItem(Name))
         return true;
-    return !Standard && Syndicate2430SpecialItem(Name);
+    return Syndicate2430SpecialItem(Name) && Syndicate2430SpecialAllowed(Group, Name);
 }
 
 // Bots use only ordinary guns from the standard 24.30 pool, never boss/exotic/event loot.
@@ -145,7 +188,7 @@ inline bool Syndicate2430BotLootItem(std::string_view Name)
 }
 
 // Single row-filter decision shared by the live loot path and the unit tests.
-inline bool Syndicate2430LootRowAllowed(std::string_view Name, bool Standard)
+inline bool Syndicate2430LootRowAllowed(std::string_view Name, std::string_view Group)
 {
-    return Syndicate2430LootAllowed(Name, Standard);
+    return Syndicate2430LootAllowed(Name, Group);
 }

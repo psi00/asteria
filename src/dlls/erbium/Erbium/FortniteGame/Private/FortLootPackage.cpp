@@ -138,7 +138,7 @@ void UFortLootPackage::SetupLDSForPackage(TArray<FFortItemEntry*>& LootDrops, SD
             else
             {
                 const std::string Name = Def->Name.ToString().c_str();
-                if (!Syndicate2430LootRowAllowed(Name, Standard2430))
+                if (!Syndicate2430LootRowAllowed(Name, TierGroupName))
                     continue;
             }
         }
@@ -335,7 +335,6 @@ void UFortLootPackage::SetupLDSForPackage(TArray<FFortItemEntry*>& LootDrops, SD
 
     if (!foundAmmo && AmmoEntry && LootPackage->Count > 0)
         LootDrops.Add(AmmoEntry);
-    LPGroups.Free();
 }
 
 void UFortLootPackage::ChooseLootForContainer(TArray<FFortItemEntry*>& LootDrops, FName TierGroup, int LootTier, int WorldLevel, ABuildingContainer* Container)
@@ -515,7 +514,7 @@ bool UFortLootPackage::SpawnLootHook(ABuildingContainer* Container)
 
     UFortLootPackage::ChooseLootForContainer(LootDrops, RealTierGroup, -1, GameMode->GameState->WorldLevel, Container);
 
-    if (LootDrops.Num() == 0)
+    if (SyndicateIs2430Patch(VersionInfo.FortniteVersion) && LootDrops.Num() == 0)
     {
         const std::string Tier = RealTierGroup.ToString().c_str();
         const std::string Kind = Container->Class->Name.ToString().c_str();
@@ -591,6 +590,7 @@ void UFortLootPackage::SpawnLoot(FName& TierGroup, FVector Loc)
         AFortInventory::SpawnPickup(Loc, *LootDrop);
         free(LootDrop);
     }
+    LootDrops.Free();
 }
 
 bool ServerOnAttemptInteract(ABuildingContainer* BuildingContainer, AFortPlayerPawnAthena*)
@@ -785,7 +785,7 @@ bool SyndicateVaultedThisSeason(const UObject* Item)
     if (SyndicateIs2430Patch(VersionInfo.FortniteVersion))
     {
         const std::string Name = Item->Name.ToString().c_str();
-        return Syndicate2430LootType(Name) && !Syndicate2430LootAllowed(Name, false);
+        return Syndicate2430LootType(Name) && !Syndicate2430LootPoolItem(Name);
     }
     return false;
 }

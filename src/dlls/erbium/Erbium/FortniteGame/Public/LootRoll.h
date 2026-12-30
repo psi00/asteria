@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <map>
 
-// Loot rules that need no engine types, so Validation/loot-roll-test.cpp can check them.
+// Loot rules that need no engine types, so Validation/loot-pool-2430-test.cpp can check them.
 namespace SyndicateLootRoll
 {
     // Category for a roll in [0, sum of weights), each picked in proportion to its weight. -1 if out of range.

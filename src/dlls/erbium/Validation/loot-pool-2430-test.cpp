@@ -20,8 +20,8 @@ int main() {
     // Every curated standard item passes standard and special row filters and is allowed for bots only if it is a gun.
     for (auto Name : Syndicate2430LootPoolItems) {
         CHECK(Syndicate2430LootPoolItem(Name), Name.data());
-        CHECK(Syndicate2430LootAllowed(Name, true), Name.data());
-        CHECK(Syndicate2430LootAllowed(Name, false), Name.data());
+        CHECK(Syndicate2430LootAllowed(Name, "Loot_AthenaTreasure"), Name.data());
+        CHECK(Syndicate2430LootAllowed(Name, "Loot_DisplayCase_Exotics"), Name.data());
         if (Name.rfind("WID_", 0) == 0)
             CHECK(Syndicate2430BotLootItem(Name) == (Name.find("Melee") == std::string_view::npos && Name.find("Launcher") == std::string_view::npos), Name.data());
     }
@@ -40,17 +40,37 @@ int main() {
     CHECK(Syndicate2430LootPoolItem("WID_Sniper_Heavy_Athena_SR_Ore_T03"), "Heavy Sniper legendary allowed");
     CHECK(Syndicate2430BotLootItem("WID_Shotgun_RadicalPump_Athena_UC"), "standard gun usable by bots");
 
-    // Exotic/boss/event items stay out of standard chest/floor rolls, but special groups can still drop them.
-    for (const char* Name : { "WID_Assault_MusterScoped_Athena_EX", "WID_Assault_Radical_CoreAR_Athena_UR_CloneBoss",
-                               "WID_Assault_PastaRipper_Athena_MMObj", "WID_Shotgun_Breach_Athena_X",
-                               "WID_Shotgun_RadicalPump_Athena_UR", "WID_WaffleTruck_Sniper_DragonBreath",
-                               "WID_Athena_Galileo_Lobster_Realm", "Athena_PurpleStuff", "AGID_MMObj_BunkerKeycard" }) {
+    // Exotic/boss/event items stay out of standard chest/floor rolls and are only allowed
+    // in the exact 24.30 special tables that own them.
+    struct SpecialCase { const char* Name; const char* Group; };
+    const SpecialCase Special[] = {
+        { "WID_Assault_MusterScoped_Athena_EX", "Loot_DisplayCase_Exotics" },
+        { "WID_Assault_Radical_CoreAR_Athena_UR_CloneBoss", "Loot_Boss_CloneBunker" },
+        { "WID_Assault_PastaRipper_Athena_MMObj", "Loot_MMO_ClaimPOI_Solo" },
+        { "WID_Shotgun_Breach_Athena_X", "Loot_DisplayCase_Exotics" },
+        { "WID_Shotgun_RadicalPump_Athena_UR", "Loot_MMO_Bunker_FloorLoot_MythicWep" },
+        { "WID_WaffleTruck_Sniper_DragonBreath", "LTG_NPC_Item_S24_DragonBreathSniper" },
+        { "WID_Athena_Galileo_Lobster_Realm", "Loot_Boss_Realm" },
+        { "Athena_PurpleStuff", "Loot_MMO_ChestCache_Epic_Solo" },
+        { "AGID_MMObj_BunkerKeycard", "Loot_Boss_CloneBunker" },
+        { "WID_Athena_SMG_Slap_X", "Loot_DisplayCase_Exotics" },
+        { "WID_SMG_MusterQuick_Athena_ZeroX", "LTG_NPC_Item_S24_HeistedBlinkMagSMG" },
+        { "WID_Shotgun_Stack_Athena_X", "Loot_DisplayCase_Exotics" },
+        { "AGID_WaffleTruck_Rocket_Slurp", "Loot_DisplayCase_Exotics" },
+    };
+    for (const auto& Case : Special) {
+        const char* Name = Case.Name;
         CHECK(!Syndicate2430LootPoolItem(Name), Name);
-        CHECK(!Syndicate2430LootAllowed(Name, true), Name);
+        CHECK(!Syndicate2430LootAllowed(Name, "Loot_AthenaTreasure"), Name);
         CHECK(Syndicate2430SpecialItem(Name), Name);
-        CHECK(Syndicate2430LootAllowed(Name, false), Name);
+        CHECK(Syndicate2430SpecialAllowed(Case.Group, Name), Name);
+        CHECK(Syndicate2430LootAllowed(Name, Case.Group), Name);
+        CHECK(!Syndicate2430LootAllowed(Name, "Loot_SidewaysTreasure_Normal_Unlocked"), Name);
+        CHECK(!Syndicate2430LootAllowed(Name, "Loot_AthenaMeteorDrop"), Name);
         CHECK(!Syndicate2430BotLootItem(Name), Name);
     }
+    CHECK(!Syndicate2430LootAllowed("WID_Assault_MusterScoped_Athena_EX", "Loot_Boss_Realm"), "special item rejected in another special table");
+    CHECK(!Syndicate2430LootAllowed("Athena_PurpleStuff", "Loot_RepublicChest"), "stale event table cannot drop 24.30 special");
 
     // Old/vaulted and uncurated rarity variants must fail closed in every group.
     const char* Rejected[] = {
@@ -76,8 +96,9 @@ int main() {
     };
     for (const char* Name : Rejected) {
         CHECK(!Syndicate2430LootPoolItem(Name), Name);
-        CHECK(!Syndicate2430LootAllowed(Name, true), Name);
-        CHECK(!Syndicate2430LootAllowed(Name, false), Name);
+        CHECK(!Syndicate2430LootAllowed(Name, "Loot_AthenaTreasure"), Name);
+        CHECK(!Syndicate2430LootAllowed(Name, "Loot_DisplayCase_Exotics"), Name);
+        CHECK(!Syndicate2430LootAllowed(Name, "Loot_Boss_CloneBunker"), Name);
         CHECK(!Syndicate2430BotLootItem(Name), Name);
     }
 
@@ -87,8 +108,8 @@ int main() {
                                "AmmoDataRockets", "WoodItemData", "StoneItemData", "MetalItemData",
                                "Athena_WadsItemData" }) {
         CHECK(Syndicate2430LootType(Name) == (std::string_view(Name) == "Athena_WadsItemData" ? true : false), Name);
-        CHECK(Syndicate2430LootAllowed(Name, true), Name);
-        CHECK(Syndicate2430LootAllowed(Name, false), Name);
+        CHECK(Syndicate2430LootAllowed(Name, "Loot_AthenaTreasure"), Name);
+        CHECK(Syndicate2430LootAllowed(Name, "Loot_DisplayCase_Exotics"), Name);
     }
 
     // Standard vs special tier groups.
@@ -104,17 +125,19 @@ int main() {
                                "Loot_Boss_CloneBunker", "Loot_RepublicChest", "Loot_AoT_Chest",
                                "Loot_Clonetrooper", "Loot_Specialist_Heavy", "Loot_MMO_ChestCache_Epic_Solo",
                                "Loot_MMO_ClaimPOI_Solo", "Loot_MMO_Bunker_FloorLoot_MythicWep",
-                               "LTG_Vend_Malfunction", "Loot_AI_Llama_Eliminated" })
+                               "LTG_Vend_Malfunction", "Loot_AI_Llama_Eliminated",
+                               "Loot_ApolloBoss_Fake" })
         CHECK(!Syndicate2430StandardLootGroup(Group), Group);
 
-    CHECK(Syndicate2430LootRowAllowed("WID_Shotgun_RadicalPump_Athena_VR", true), "standard chest keeps 24.30 gun");
-    CHECK(!Syndicate2430LootRowAllowed("WID_Shotgun_Standard_Athena_SR_Ore_T03", true), "standard chest drops old gun");
-    CHECK(!Syndicate2430LootRowAllowed("WID_Shotgun_Breach_Athena_X", true), "standard chest drops exotic");
-    CHECK(Syndicate2430LootRowAllowed("WID_Shotgun_Breach_Athena_X", false), "special display case keeps 24.30 exotic");
-    CHECK(!Syndicate2430LootRowAllowed("WID_Shotgun_SemiAuto_Athena_VR_Ore_T03", false), "special group drops old gun");
-    CHECK(Syndicate2430LootRowAllowed("Athena_WadsItemData", true), "standard chest keeps gold bars");
-    CHECK(Syndicate2430LootRowAllowed("WID_Athena_HealSpray", true), "standard chest keeps Med Mist");
-    CHECK(!Syndicate2430LootRowAllowed("WID_Athena_SMG_Slap_X", true), "standard chest drops Heisted SMG");
+    CHECK(Syndicate2430LootRowAllowed("WID_Shotgun_RadicalPump_Athena_VR", "Loot_AthenaTreasure"), "standard chest keeps 24.30 gun");
+    CHECK(!Syndicate2430LootRowAllowed("WID_Shotgun_Standard_Athena_SR_Ore_T03", "Loot_AthenaTreasure"), "standard chest drops old gun");
+    CHECK(!Syndicate2430LootRowAllowed("WID_Shotgun_Breach_Athena_X", "Loot_AthenaTreasure"), "standard chest drops exotic");
+    CHECK(Syndicate2430LootRowAllowed("WID_Shotgun_Breach_Athena_X", "Loot_DisplayCase_Exotics"), "special display case keeps 24.30 exotic");
+    CHECK(!Syndicate2430LootRowAllowed("WID_Shotgun_Breach_Athena_X", "Loot_RepublicChest"), "stale event table drops no 24.30 exotic");
+    CHECK(!Syndicate2430LootRowAllowed("WID_Shotgun_SemiAuto_Athena_VR_Ore_T03", "Loot_DisplayCase_Exotics"), "special group drops old gun");
+    CHECK(Syndicate2430LootRowAllowed("Athena_WadsItemData", "Loot_AthenaTreasure"), "standard chest keeps gold bars");
+    CHECK(Syndicate2430LootRowAllowed("WID_Athena_HealSpray", "Loot_AthenaTreasure"), "standard chest keeps Med Mist");
+    CHECK(!Syndicate2430LootRowAllowed("WID_Athena_SMG_Slap_X", "Loot_AthenaTreasure"), "standard chest drops Heisted SMG");
 
     // Roll helpers: category weights and empty-roll fallback.
     const std::map<int, int> Weights{ { 0, 0 }, { 1, 70 }, { 2, 25 }, { 3, 5 } };
