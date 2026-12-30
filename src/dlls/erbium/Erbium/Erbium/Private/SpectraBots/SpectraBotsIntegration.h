@@ -1693,6 +1693,62 @@ namespace SpectraBots
         return GotResult && GotHit;
     }
 
+    // Pawn-aware ballistic trace. ProbeGround uses TraceTypeQuery1 (Visibility), which pawn
+    // capsules ignore on 24.30: bot shots passed straight through every player/bot (0 hits).
+    // Trace WorldStatic + WorldDynamic + Pawn object types, falling back to ProbeGround.
+    inline bool ShootTrace(RoamingPawn* Pawn, FVector Start, FVector End, float Radius,
+        bool& Hit, FVector& Point, FVector& Normal, AActor** HitActor = nullptr)
+    {
+        if (HitActor) *HitActor = nullptr;
+        auto Library = UKismetSystemLibrary::GetDefaultObj();
+        static auto Fn = Library ? Library->GetFunction("SphereTraceSingleForObjects") : nullptr;
+        static auto HitStruct = FindStruct("HitResult");
+        if (!Fn || !HitStruct) return ProbeGround(Pawn, Start, End, Radius, Hit, Point, Normal, HitActor);
+        static const auto Params = Fn->GetParamsNamed();
+        std::vector<uint8> Buffer(Params.Size, 0);
+        auto Put = [&](const char* Name, const auto& Value) {
+            size_t Size = sizeof(Value);
+            if constexpr (std::is_same_v<std::decay_t<decltype(Value)>, FVector>) Size = FVector::Size();
+            for (auto& P : Params.NameOffsetMap)
+                if (P.Name == Name && P.ElementSize == Size && P.Offset + Size <= Buffer.size())
+                { memcpy(Buffer.data() + P.Offset, &Value, Size); return true; }
+            return false;
+        };
+        TArray<AActor*> Ignore;
+        if (Pawn && !Pawn->bActorIsBeingDestroyed) Ignore.Add(Pawn);
+        TArray<uint8> ObjectTypes;
+        ObjectTypes.Add(0); // ObjectTypeQuery1 = WorldStatic
+        ObjectTypes.Add(1); // ObjectTypeQuery2 = WorldDynamic
+        ObjectTypes.Add(2); // ObjectTypeQuery3 = Pawn
+        bool Valid = Put("WorldContextObject", UWorld::GetWorld()) && Put("Start", Start) && Put("End", End)
+            && Put("Radius", Radius) && Put("ObjectTypes", ObjectTypes)
+            && Put("ActorsToIgnore", Ignore) && Put("bIgnoreSelf", true);
+        Put("bTraceComplex", false);
+        Put("DrawDebugType", uint8(0));
+        if (!Valid) { ObjectTypes.Free(); Ignore.Free(); return ProbeGround(Pawn, Start, End, Radius, Hit, Point, Normal, HitActor); }
+        Library->ProcessEvent(Fn, Buffer.data());
+        bool GotHit = false, GotResult = false;
+        for (auto& P : Params.NameOffsetMap)
+        {
+            if (P.Name == "ReturnValue") { Hit = Buffer[P.Offset] != 0; GotResult = true; }
+            if (P.Name == "OutHit")
+            {
+                static const auto PO = HitStruct->GetOffset("ImpactPoint"), NO = HitStruct->GetOffset("ImpactNormal");
+                if (PO != (uint32)-1 && NO != (uint32)-1 && PO + FVector::Size() <= P.ElementSize && NO + FVector::Size() <= P.ElementSize)
+                {
+                    memcpy(&Point, Buffer.data() + P.Offset + PO, FVector::Size());
+                    memcpy(&Normal, Buffer.data() + P.Offset + NO, FVector::Size());
+                    GotHit = true;
+                    if (HitActor){static const auto AO = HitStruct->GetOffset("Actor");
+                        if (AO != (uint32)-1 && AO + sizeof(TWeakObjectPtr<AActor>) <= P.ElementSize)
+                            *HitActor = ((TWeakObjectPtr<AActor>*)(Buffer.data() + P.Offset + AO))->Get();}
+                }
+            }
+        }
+        ObjectTypes.Free(); Ignore.Free();
+        return GotResult && GotHit;
+    }
+
     inline bool WalkableAhead(RoamingPawn* Pawn, FVector Location, FVector Direction, float LookAhead = 280.f, bool Extend = true)
     {
         bool Hit=false;FVector Point{},Normal{};
@@ -3888,7 +3944,7 @@ namespace SpectraBots
             // who rode the bus to the end is ejected by the game, while their bot teammates were still aboard when the
             // window closed and the failsafe took them out of the match (looked like the bots left).
             if(Human && Human->IsInAircraft() && Close-Now>6.f)return;
-            if(!Human && !FiftyTeamMode() && AssignedDropRegion(int(&B-Bots.data()),DesiredBotCount())>=0)Delay=2.f+float(int(&B-Bots.data())*37%40)/10.f;
+            if(!Human && !FiftyTeamMode() && !LateGameDrop())Delay=.6f+float(int(&B-Bots.data())*37%32)/10.f;
             if(!Human && Now<Open+Delay)return;
             if(Human && !Human->IsInAircraft() && Human->MyFortPawn){
                 auto P=Human->MyFortPawn->K2_GetActorLocation();auto Top=P,Bottom=P;Top.Z+=500;Bottom.Z-=30000;
@@ -3984,7 +4040,17 @@ namespace SpectraBots
                 bool Wait=Distance>Mine && (B.FiftyPreviousBusDistance<0 || Distance<B.FiftyPreviousBusDistance) && Close-Now>2.5f && Now<Latest;
                 B.FiftyPreviousBusDistance=Distance;if(Wait)return;
             }
-            else if(FiftyTeamMode() || (!Human && B.DropRegion>=0)){auto Distance=float(FlatDistance(Bus,B.LandSpot));bool Wait=FiftyWaitForApproach(Distance,B.FiftyPreviousBusDistance,Close-Now);B.FiftyPreviousBusDistance=Distance;if(Wait)return;}
+            else if(FiftyTeamMode()){auto Distance=float(FlatDistance(Bus,B.LandSpot));bool Wait=FiftyWaitForApproach(Distance,B.FiftyPreviousBusDistance,Close-Now);B.FiftyPreviousBusDistance=Distance;if(Wait)return;}
+            else if(!Human){
+                // Standard BR: jump ~800-900m (80,000-90,000 uu) before the landing POI on the
+                // approach, like a player. Waiting until the bus is almost above it (the old
+                // 18,000 threshold) left bots gliding backwards or dropping on top of people.
+                const double Want=80000.0+double((int(&B-Bots.data())*53+19)%101)*100.0;
+                const double Distance=FlatDistance(Bus,B.LandSpot);
+                const bool Approaching=B.FiftyPreviousBusDistance<0 || Distance<B.FiftyPreviousBusDistance-25.0;
+                if(Distance>Want && Approaching && Close-Now>2.5f){B.FiftyPreviousBusDistance=float(Distance);return;}
+                B.FiftyPreviousBusDistance=float(Distance);
+            }
             if(NoBus){
                 // Start a short glide from the bot's landing spot, on the side facing the sky point, at sky height.
                 float DX=float(Bus.X-B.LandSpot.X),DY=float(Bus.Y-B.LandSpot.Y),Len=sqrtf(DX*DX+DY*DY);float Back=(std::min)(Len,6000.f);
@@ -3995,7 +4061,7 @@ namespace SpectraBots
             // aircraft membership / skydiving state. No replacement above a POI.
             auto OldPawn = B.Pawn;
             bool PassengerFallback=false;
-            char JumpLine[200]; snprintf(JumpLine, sizeof(JumpLine), "bus: jump request inAircraft=%d vft=%u bus=%.0f,%.0f,%.0f elapsed=%.1f window=%.1f/%.1f/%.1f\n", (int)B.Controller->IsInAircraft(), ServerAttemptAircraftJumpVft, Bus.X, Bus.Y, Bus.Z, B.BusTime,Open,Now,Close); AppendBotLog(JumpLine);
+            char JumpLine[240]; snprintf(JumpLine, sizeof(JumpLine), "bus: jump request inAircraft=%d vft=%u bus=%.0f,%.0f,%.0f elapsed=%.1f window=%.1f/%.1f/%.1f dist=%.0f\n", (int)B.Controller->IsInAircraft(), ServerAttemptAircraftJumpVft, Bus.X, Bus.Y, Bus.Z, B.BusTime,Open,Now,Close,FlatDistance(Bus,B.LandSpot)); AppendBotLog(JumpLine);
             // A connectionless bot cannot send a player-owned server RPC.
             // Invoke the same authority implementation used by Erbium's RPC hook.
             // With no aircraft the native jump has nothing to jump from; go straight to the passenger spawn.
@@ -9039,7 +9105,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
                 else {To.X+=float(-LY/LL*Side*Off);To.Y+=float(LX/LL*Side*Off);To.Z+=(float(rand()%201)-100.f)/100.f*50.f;}
             }
             bool Hit=false; FVector Point{}, Normal{}; AActor* HitActor=nullptr;
-            if (!ProbeGround(B.Pawn, From, To, 2.f, Hit, Point, Normal, &HitActor)) return true;
+            if (!ShootTrace(B.Pawn, From, To, 2.f, Hit, Point, Normal, &HitActor)) return true;
             float Damage=HitActor==Enemy?ShotDamage(Stats,float(Distance)):0.f;
             std::unordered_map<ABuildingSMActor*,float> BuildingDamage;
             auto AddBuildingHit=[&](AActor* Actor,float Range) {
@@ -9055,7 +9121,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
                 double Cone=(std::max)(18.0,Distance*.05)*(B.Skill>=3?.85:B.Skill==2?1.:1.4);
                 End.X+=(float(rand()%201)-100)/100*Cone;End.Y+=(float(rand()%201)-100)/100*Cone;End.Z+=(float(rand()%201)-100)/100*Cone;
                 bool PelletHit=false;FVector HP{},HN{};AActor* HA=nullptr;
-                if(ProbeGround(B.Pawn,From,End,2,PelletHit,HP,HN,&HA) && PelletHit) {
+                if(ShootTrace(B.Pawn,From,End,2,PelletHit,HP,HN,&HA) && PelletHit) {
                     AddBuildingHit(HA,float(FlatDistance(From,HP)));
                     if(HA==Enemy){Damage+=ShotDamage(Stats,float(Distance));Hit=true;HitActor=Enemy;Point=HP;Normal=HN;}
                 }
@@ -9193,7 +9259,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         // The swing lands on whatever is in front: the opponent, or a wall/build in the way.
         auto From=Location;From.Z+=50;auto To=At;To.Z+=35;
         bool Hit=false;FVector Point{},Normal{};AActor* HitActor=nullptr;
-        if(!ProbeGround(B.Pawn,From,To,2.f,Hit,Point,Normal,&HitActor))return 2;
+        if(!ShootTrace(B.Pawn,From,To,2.f,Hit,Point,Normal,&HitActor))return 2;
         if(!Hit || HitActor==Foe){
             float Damage=20.f; // OG pickaxe damage against players
             bool BotTarget=false;for(auto& Other:Bots)if(!Other.Eliminated && Other.PawnRef.Get()==Foe){BotTarget=true;break;}
