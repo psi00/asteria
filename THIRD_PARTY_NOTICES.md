@@ -7,6 +7,7 @@ Asteria's code is distributed under the GPL-3.0 license. However, we make use of
 - [FortMatchmaker by Lawin0129](https://github.com/Lawin0129/FortMatchmaker) - GPL-3.0
 - [Cobalt by Milxnor](https://github.com/Milxnor/Cobalt) - BSD-3-Clause
 - Project Syndicate by "the Syndicate team" - MIT.
+- SpectraBots bot integration, adapted from Project Syndicate / Project Icicle - MIT / GPL-3.0.
 
 ## Epic Games
 

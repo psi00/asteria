@@ -139,3 +139,8 @@ public:
 
     InitHooks;
 };
+bool SyndicateInChapter2LootPool(const UObject* Item);
+bool SyndicateVaultedThisSeason(const UObject* Item);
+UObject* SyndicateClassicArPumpSwap(UObject* Item);
+
+UObject* SyndicateBatmanGrapnel();
