@@ -169,7 +169,8 @@ inline Decision Next(Memory& M, const Signals& S, const Loadout& L, const Tuning
         // Incomplete loadout: keep looting this POI (or search wider if it is empty), within the time cap.
         if (S.SinceLanding < T.MaxLootTime) { M.P = Phase::LootPoi; D.Why = S.PoiCleared ? "loadout incomplete: searching wider" : "loadout incomplete: looting POI"; }
         else { M.P = S.WantMaterials ? Phase::Farm : Phase::Rotate; D.Why = "loot time over: moving on"; }
-    } else if (!S.PoiCleared && S.SinceLanding < T.MaxLootTime * .5f) {
+    } else if (!S.PoiCleared && S.SinceLanding < (std::min)(T.MaxLootTime * .5f, 40.f)) {
+        // With the core kit complete, only a short stop to finish nearby loot; then farm/rotate.
         M.P = Phase::LootPoi; D.Why = "loadout complete: finishing the POI";
     } else {
         M.P = S.WantMaterials ? Phase::Farm : Phase::Rotate; D.Why = S.WantMaterials ? "looted: farming materials" : "looted: rotating";

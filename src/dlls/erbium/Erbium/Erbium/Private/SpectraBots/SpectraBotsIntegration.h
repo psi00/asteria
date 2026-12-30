@@ -3431,11 +3431,12 @@ namespace SpectraBots
             if(Size==0)Pawn->ProcessEvent(F,nullptr);else if(Size<=8){uint8 Args[8]{};Pawn->ProcessEvent(F,Args);}}
         Pawn->ForceNetUpdate();
     }
-    inline void OpenBotGlider(RoamingPawn* Pawn){
+    inline bool OpenBotGlider(RoamingPawn* Pawn){
+        if(!Pawn)return false;
         auto P=Pawn->GetProperty("bIsParachuteOpen");auto O=Pawn->GetOffset("bIsParachuteOpen");
-        if(!P || O==uint32(-1))return;auto& Bits=GetFromOffset<uint8>(Pawn,O);auto Mask=P->GetFieldMask();if(Bits&Mask)return;Bits|=Mask;
+        if(!P || O==uint32(-1))return false;auto& Bits=GetFromOffset<uint8>(Pawn,O);auto Mask=P->GetFieldMask();if(Bits&Mask)return true;Bits|=Mask;
         if(!EarlyChapterOne())if(auto F=Pawn->GetFunction("OnRep_IsParachuteOpen"))Pawn->Call<void>(F,false); // same crash risk on 1.7.2/1.8.x
-        Pawn->ForceNetUpdate();
+        Pawn->ForceNetUpdate();return true;
     }
     // "Thank the bus driver" (6.x and later; any build whose player state has bThankedBusDriver). Each match a
     // random share of the bots (5-45%) thanks the driver, each at its own moment of the bus ride, the way a lobby
@@ -4031,18 +4032,25 @@ namespace SpectraBots
         B.GlideWobbleTime+=DT;
         if(AimD>1500){const float W=B.GlideWobble*sinf(B.GlideWobbleTime*.7f+B.GlideJitter);const float IX=Input.X,IY=Input.Y;Input.X=IX-IY*W;Input.Y=IY+IX*W;
             const float L=sqrtf(Input.X*Input.X+Input.Y*Input.Y);if(L>1e-3f){Input.X=Input.X/L;Input.Y=Input.Y/L;}}
-        const bool Dive = !B.GlideBend && P.Z - B.LandSpot.Z > B.GlideDiveHeight && D<(P.Z-B.LandSpot.Z)*B.GlideDiveRatio;
-        if(!Dive)OpenBotGlider(B.Pawn);
-        auto Glider=B.Pawn->GetFunction("IsParachuteOpen");
-        if(!B.GliderSpread && Glider && B.Pawn->Call<bool>(Glider)){B.GliderSpread=true;}
-        if (Dive) Input.Z = -1.f;
+        // Skydive all the way down; only open the glider near the ground (or when the game auto-deploys it).
+        // Previously this called OpenBotGlider whenever !Dive, and Dive is false for the whole early descent
+        // whenever the target is far horizontally, so bots popped their gliders on the first air tick.
+        const float Above = P.Z - B.LandSpot.Z;
+        auto Glider = B.Pawn->GetFunction("IsParachuteOpen");
+        bool GliderOpen = Glider && B.Pawn->Call<bool>(Glider);
+        if(!GliderOpen && Above <= (EarlyChapterOne() ? B.GlideOpen : (std::max)(B.GlideOpen, 7500.f)) && Above > -200.f){
+            GliderOpen = OpenBotGlider(B.Pawn);
+            if(GliderOpen && !B.GliderSpread){char GL[140];snprintf(GL,sizeof(GL),"glider: opened at %.0f above landing spot\n",Above);AppendBotLog(GL);}
+        }
+        if(GliderOpen) B.GliderSpread = true;
+        const bool Dive = !GliderOpen && !B.GlideBend && Above > B.GlideDiveHeight && D < Above * B.GlideDiveRatio;
+        if (Dive) Input.Z = -1.f; else Input.Z = 0.f;
         // 1.7.2 / 1.8.x: the game refuses the bus jump for AI, so the bot's pawn comes from
         // RestartPlayer and is not really skydiving: it dropped straight down from the bus (often
         // over the sea at the map edge) and died to the fall. Fly it to its landing spot the way a
         // skydiver and then a glider would: fast while high, gliding speed for the last stretch.
         if(EarlyChapterOne()){
-            float Above=P.Z-B.LandSpot.Z;
-            bool High=Above>B.GlideOpen;
+            bool High=!GliderOpen && Above>B.GlideOpen;
             FVector V{};
             // Slower than before (it fell 1,700-4,000 a second and glided at 900 across, which looked rushed): a
             // skydive near 1,200 down (2,600 diving), a glider near 420 down and 750 across, each bot +-12 %.
@@ -4057,10 +4065,10 @@ namespace SpectraBots
             if(BotMoveMode(M)!=3)M->SetMovementMode(uint8(3),uint8(0));
             M->Velocity=V;
         }
-        FRotator R{}; R.Pitch = Dive ? B.GlidePitch : B.GlideCruisePitch; R.Yaw = atan2(Input.Y, Input.X) * 180.f / 3.14159265f;
+        FRotator R{}; R.Pitch = GliderOpen ? B.GlideCruisePitch : (Dive ? B.GlidePitch : B.GlideCruisePitch); R.Yaw = atan2(Input.Y, Input.X) * 180.f / 3.14159265f;
         B.Driver->SetControlRotation(R);
 
-        // Leave vertical motion, floor detection and glider deployment to the game.
+        // Leave vertical motion and floor detection to the game; the glider is opened only near the ground above.
         B.Pawn->AddMovementInput(Input, (Dive || D > 80) ? 1.f : 0.f, true);
     }
 
@@ -5579,6 +5587,9 @@ namespace SpectraBots
         if(O.Heal>=0)T.HealThreshold=(std::clamp)(O.Heal,1.f,99.f);
         if(O.Shield>=0)T.MinShieldsBeforeFight=(std::clamp)(O.Shield,0.f,100.f);
         if(O.Mats>=0){T.TargetMaterialCount=(std::clamp)(int(O.Mats),0,2900);T.FarmUntil=(std::min)(2997,T.TargetMaterialCount+250);}
+        // Arena gets its own higher, per-type material plan: ~500 wood / 300 stone / 300 metal.
+        // Normal BR keeps the lighter total-target profile.
+        if(ArenaMatch() && O.Mats<0){T.TargetWood=500;T.TargetStone=300;T.TargetMetal=300;T.TargetMaterialCount=1100;T.FarmUntil=1100;}
         // Phase 8: playstyle shifts heal/shield readiness. A cautious bot (defensive/passive) heals earlier and
         // tops shields more; an aggressive bot fights at lower health and bothers less with shields. Bounded so
         // no style heals constantly or refuses to heal. An explicit server override above still wins.
@@ -9583,7 +9594,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
             else if(CN.find("Rock")!=std::string::npos || CN.find("Stone")!=std::string::npos || CN.find("Brick")!=std::string::npos)Stack=&B.StoneBudget;
             else if(CN.find("Metal")!=std::string::npos || CN.find("Car")!=std::string::npos)Stack=&B.MetalBudget;
             // Bots start with 50 of each and build their stacks up over the match: 8/6 per hit plus UpdateMaterialIncome.
-            *Stack=(std::min)(999,*Stack+(B.Skill>=2?8:6));}
+            *Stack=(std::min)(500,*Stack+(B.Skill>=2?8:6));}
         float After=Obstacle->bActorIsBeingDestroyed?0.f:Wall->GetHealth();
         // (per-swing "wall health" lines removed to keep full-match logs small)
         if(After>=Before){B.Unbreakable.emplace_back(Obstacle);FinishHarvest(B);return false;}
@@ -10193,11 +10204,12 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         if(B.FailedLootRetry<=0){B.FailedLootRetry=60;B.FailedLoot.clear();}
         auto Failed = [&](AActor* A) { for (auto& F : B.FailedLoot) if (F.Get() == A) return true; return false; };
         auto Target = B.LootTarget.Get();
-        if (Target && (Target->bActorIsBeingDestroyed || B.LootAge > 40.f || (B.LootAge > 20.f && Target->K2_GetActorLocation().Z - B.Pawn->K2_GetActorLocation().Z > 1152.f)))
+        if (Target && (Target->bActorIsBeingDestroyed || B.LootAge > 25.f || (B.LootAge > 10.f && Target->K2_GetActorLocation().Z - B.Pawn->K2_GetActorLocation().Z > 1152.f)))
         {
+            auto TName=Target->Name.ToString();auto TAge=B.LootAge;
             B.FailedLoot.emplace_back(Target);
             if(Target->IsA(ABuildingContainer::StaticClass()))Experience.Observe(ChestMemory(Target->K2_GetActorLocation()),false);
-            AppendBotLog("loot: temporarily skipping unreachable target\n");
+            char TL[240];snprintf(TL,sizeof(TL),"loot: skipping unreachable %s after %.0fs\n",TName.c_str(),TAge);AppendBotLog(TL);
             B.LootTarget = {}; B.LootEntrance = {}; B.EntranceAligned=false; B.CrossingEntrance = false; Target = nullptr;
         }
         const auto LT=LootTuning(B);const auto Kit=BotLoadout(B);const bool KitDone=!LT.Enabled || Kit.Complete(LT);
@@ -10231,7 +10243,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
             const bool FewGuns=VersionInfo.FortniteVersion>=6 && B.Inventory.size()<3;
             double Best = B.HasGun ? (B.Inventory.size()<5?(FewGuns || (LT.Enabled && !KitDone)?2600:1200):(LT.Enabled?1200:0)) : (LocalOnly ? 800 : 8000);
             const bool CommittedChest=TacticalBotSeason() && !B.HasGun && B.InitialLootTime>0 && Target && Target->IsA(ABuildingContainer::StaticClass()) && FlatDistance(P,Target->K2_GetActorLocation())<3000;
-            if(CommittedChest)Best=300; // Only a visible gun at our feet interrupts the landing chest.
+            if(CommittedChest)Best=700; // A visible gun nearby still beats a long run/stall toward the landing chest.
 
             TArray<AActor*> PickupActors;
             CachedActors(AFortPickupAthena::StaticClass(), PickupActors,P,B.HasGun?(B.ChestLootTime>0?1800.f:(FewGuns || (LT.Enabled && !KitDone)?2700.f:1300.f)):(LocalOnly?1000.f:8500.f));
@@ -10331,14 +10343,16 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         // Equipped bots leave an exhausted chest instead of waiting out its timer.
         if (!Target && B.ChestLootTime>0 && !B.HasGun){B.Target=B.ChestLootPosition;B.DirectionTime=1;return true;}
         if (!Target && B.HasGun)B.ChestLootTime=0;
-        // Watchdog: 7 s with a target and no movement (not while breaking a wall or waiting at an opened chest).
+        // Watchdog: no meaningful movement toward the target for 2.5 s (not while breaking a wall or waiting at
+        // an opened chest). Also drop a target that made no path progress for 3 s. A quick switch to the next
+        // nearby gun/chest matters much more than standing at an unreachable one.
         if(Target && B.ChestLootTime<=0 && !B.Harvesting && !B.LootRampPending){
-            if(FlatDistance(P,B.LootIdleAnchor)>150 || fabs(P.Z-B.LootIdleAnchor.Z)>120){B.LootIdleAnchor=P;B.LootIdleTime=0;}
-            else if((B.LootIdleTime+=DT)>7.f){
+            if(FlatDistance(P,B.LootIdleAnchor)>80 || fabs(P.Z-B.LootIdleAnchor.Z)>80){B.LootIdleAnchor=P;B.LootIdleTime=0;}
+            else if((B.LootIdleTime+=DT)>2.5f || B.NoProgress>3.f){
                 B.FailedLoot.emplace_back(Target);if(auto Prev=B.LootPrevTarget.Get())if(Prev!=Target)B.FailedLoot.emplace_back(Prev);
                 if(Target->IsA(ABuildingContainer::StaticClass()))Experience.Observe(ChestMemory(Target->K2_GetActorLocation()),false);
-                AppendBotLog("loot: standing still near target for 7 s, skipping it\n");
-                B.LootTarget={};B.LootPrevTarget={};B.LootEntrance={};B.EntranceAligned=false;B.CrossingEntrance=false;B.LootIdleTime=0;B.SenseTime=0;return false;}
+                char WL[180];snprintf(WL,sizeof(WL),"loot: stuck near %s for %.1fs, skipping it\n",Target->Name.ToString().c_str(),B.LootIdleTime);AppendBotLog(WL);
+                B.LootTarget={};B.LootPrevTarget={};B.LootEntrance={};B.EntranceAligned=false;B.CrossingEntrance=false;B.LootIdleTime=0;B.NoProgress=0;B.SenseTime=0;return false;}
         } else {B.LootIdleAnchor=P;B.LootIdleTime=0;}
         if (!Target) return false;
         auto Objective=Target->K2_GetActorLocation();
@@ -14922,7 +14936,9 @@ for(auto T=(const UStruct*)V->Class;T;T=T->GetSuper())Dump(T);
             // Seasons 6+: lightly armed bots keep looting (chests, floor guns) until
             // they carry a few weapons instead of chasing unseen opponents.
             // Every season: an armed bot in LOOT_POI keeps looting (chests, floor guns, heals) before chasing unseen opponents.
-            const bool NeedLoot=!Investigating && (LootPoi || (VersionInfo.FortniteVersion>=6 && Bot.Inventory.size()<4)) && !LootCombat && LandingTime && !Fleeing && Bot.HasGun && (LootFirst || (!Bot.EnemyVisible && !ImmediateThreat)) && !InStorm && !Rotating && !Regrouping && !SecuringChest && !Bot.ReviveTarget.Get();
+            // Only LOOT_POI keeps the loot scan active. The old inventory-size clause also ran for FARM/ROTATE
+            // phases and prevented bots whose kit was complete but had <4 inventory items from ever farming.
+            const bool NeedLoot=!Investigating && LootPoi && !LootCombat && LandingTime && !Fleeing && Bot.HasGun && (LootFirst || (!Bot.EnemyVisible && !ImmediateThreat)) && !InStorm && !Rotating && !Regrouping && !SecuringChest && !Bot.ReviveTarget.Get();
             bool PreLoot=false;
             if(NeedLoot){Bot.Pursuing=false;Bot.EscapeTime=(std::min)(Bot.EscapeTime,0.f);PreLoot=UpdateMatchActions(Bot,DeltaSeconds,false);}
             // Arena, first two circles: bots do not chase other bots across the map (players save mats and health

@@ -72,6 +72,10 @@ struct Tuning {
     // Farming
     int   TargetMaterialCount = 500;   // farm when wood+stone+metal is below this...
     int   FarmUntil = 750;             // ...until this
+    // Optional per-type goals (Arena). When any is > 0 these replace the total targets for
+    // deciding whether/what to farm: e.g. 500 wood / 300 stone / 300 metal.
+    int   TargetWood = -1, TargetStone = -1, TargetMetal = -1;
+    bool PerTypeTargets() const { return TargetWood > 0 || TargetStone > 0 || TargetMetal > 0; }
     float FarmRadius = 2500.f;         // props searched within this distance
     float LateGameCircle = 4;          // from this circle stone/metal are valued too
 };
@@ -186,6 +190,13 @@ struct Materials { int Wood = 0, Stone = 0, Metal = 0; int Total() const { retur
 // Farm now? Only in loot/patrol, never in a fight, the storm, or a tight rotation.
 inline bool WantFarm(const Materials& M, bool& Farming, bool Engaged, bool InStorm, float ZoneSlack, bool HasLoadout, const Tuning& T) {
     if (!T.Enabled || Engaged || InStorm || ZoneSlack < 20.f || !HasLoadout) { Farming = false; return false; }
+    if (T.PerTypeTargets()) {
+        const bool Done = M.Wood >= T.TargetWood && M.Stone >= T.TargetStone && M.Metal >= T.TargetMetal;
+        const bool Need = M.Wood < T.TargetWood || M.Stone < T.TargetStone || M.Metal < T.TargetMetal;
+        if (Farming) { if (Done) Farming = false; }
+        else if (Need) Farming = true;
+        return Farming;
+    }
     if (Farming) { if (M.Total() >= T.FarmUntil) Farming = false; }
     else if (M.Total() < T.TargetMaterialCount) Farming = true;
     return Farming;
@@ -193,6 +204,14 @@ inline bool WantFarm(const Materials& M, bool& Farming, bool Engaged, bool InSto
 // Which material to look for: wood first (fast boxes) until a solid wood stack; stone/metal when
 // late game or holding a position, and whenever wood is already plentiful.
 inline Mat Wanted(const Materials& M, int Circle, bool Stationary, const Tuning& T) {
+    if (T.PerTypeTargets()) {
+        // Wood first (fast boxes), then the larger remaining deficit between stone and metal.
+        if (M.Wood < T.TargetWood) return Mat::Wood;
+        const int StoneNeed = (std::max)(0, T.TargetStone - M.Stone);
+        const int MetalNeed = (std::max)(0, T.TargetMetal - M.Metal);
+        if (StoneNeed > 0 || MetalNeed > 0) return StoneNeed >= MetalNeed ? Mat::Stone : Mat::Metal;
+        return Mat::Wood;
+    }
     const bool Late = Circle >= int(T.LateGameCircle) || Stationary;
     if (M.Wood < T.TargetMaterialCount / 2 && !(Late && M.Wood >= 150)) return Mat::Wood;
     if (Late) return M.Stone <= M.Metal ? Mat::Stone : Mat::Metal;
