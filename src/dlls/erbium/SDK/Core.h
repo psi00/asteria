@@ -1244,7 +1244,7 @@ namespace SDK
 
         static uint32_t Size()
         {
-            return VersionInfo.EngineVersion >= 5.3 ? 0x20 : sizeof(FSoftObjectPtr);
+            return (uint32_t)Stride();
         }
     };
 

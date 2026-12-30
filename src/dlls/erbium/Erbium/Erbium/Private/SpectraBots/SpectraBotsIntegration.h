@@ -1746,15 +1746,22 @@ namespace SpectraBots
         auto Library = UKismetSystemLibrary::GetDefaultObj();
         static auto Fn = Library ? Library->GetFunction("SphereTraceSingleForObjects") : nullptr;
         static auto HitStruct = FindStruct("HitResult");
-        if (!Fn || !HitStruct) return ProbeGround(Pawn, Start, End, Radius, Hit, Point, Normal, HitActor);
+        if (!Fn || !HitStruct)
+        {
+            static bool UnavailableLogged=false;
+            if(!UnavailableLogged){UnavailableLogged=true;AppendBotLog("combat: ShootTrace fallback: SphereTraceSingleForObjects or HitResult unavailable; using visibility trace\n");}
+            return ProbeGround(Pawn, Start, End, Radius, Hit, Point, Normal, HitActor);
+        }
         static const auto Params = Fn->GetParamsNamed();
         std::vector<uint8> Buffer(Params.Size, 0);
+        const char* MissingParam = nullptr;
         auto Put = [&](const char* Name, const auto& Value) {
             size_t Size = sizeof(Value);
             if constexpr (std::is_same_v<std::decay_t<decltype(Value)>, FVector>) Size = FVector::Size();
             for (auto& P : Params.NameOffsetMap)
                 if (P.Name == Name && P.ElementSize == Size && P.Offset + Size <= Buffer.size())
                 { memcpy(Buffer.data() + P.Offset, &Value, Size); return true; }
+            if (!MissingParam) MissingParam = Name;
             return false;
         };
         TArray<AActor*> Ignore;
@@ -1768,7 +1775,13 @@ namespace SpectraBots
             && Put("ActorsToIgnore", Ignore) && Put("bIgnoreSelf", true);
         Put("bTraceComplex", false);
         Put("DrawDebugType", uint8(0));
-        if (!Valid) { ObjectTypes.Free(); Ignore.Free(); return ProbeGround(Pawn, Start, End, Radius, Hit, Point, Normal, HitActor); }
+        if (!Valid)
+        {
+            static bool MismatchLogged=false;
+            if(!MismatchLogged){MismatchLogged=true;AppendBotLog(("combat: ShootTrace fallback: parameter layout mismatch (missing="+std::string(MissingParam?MissingParam:"?")+" size="+std::to_string(Params.Size)+"); using visibility trace\n").c_str());}
+            ObjectTypes.Free(); Ignore.Free();
+            return ProbeGround(Pawn, Start, End, Radius, Hit, Point, Normal, HitActor);
+        }
         Library->ProcessEvent(Fn, Buffer.data());
         bool GotHit = false, GotResult = false;
         for (auto& P : Params.NameOffsetMap)
@@ -4116,7 +4129,7 @@ namespace SpectraBots
                 // 18,000 threshold) left bots gliding backwards or dropping on top of people.
                 const double Want=80000.0+double((int(&B-Bots.data())*53+19)%101)*100.0;
                 const double Distance=FlatDistance(Bus,B.LandSpot);
-                const bool Approaching=B.FiftyPreviousBusDistance<0 || Distance<B.FiftyPreviousBusDistance-25.0;
+                const bool Approaching=B.FiftyPreviousBusDistance<0 || Distance<B.FiftyPreviousBusDistance-1.0;
                 if(Distance>Want && Approaching && Close-Now>2.5f){B.FiftyPreviousBusDistance=float(Distance);return;}
                 B.FiftyPreviousBusDistance=float(Distance);
             }
