@@ -784,8 +784,11 @@ bool SyndicateVaultedThisSeason(const UObject* Item)
         return false;
     if (SyndicateIs2430Patch(VersionInfo.FortniteVersion))
     {
+        // Old/vaulted items only: 24.30 special items are excluded from standard/bot
+        // pools by their own checks, but they are not "vaulted".
         const std::string Name = Item->Name.ToString().c_str();
-        return Syndicate2430LootType(Name) && !Syndicate2430LootPoolItem(Name);
+        return Syndicate2430LootType(Name) && !Syndicate2430LootPoolItem(Name)
+            && !Syndicate2430SpecialItem(Name);
     }
     return false;
 }
