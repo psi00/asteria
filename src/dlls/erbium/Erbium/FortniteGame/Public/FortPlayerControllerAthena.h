@@ -110,6 +110,33 @@ public:
     DEFINE_STRUCT_NEWOBJ_PROP(KillerPawn, AFortPlayerPawnAthena);
     DEFINE_STRUCT_PROP(Tags, FGameplayTagContainer);
     DEFINE_STRUCT_NEWOBJ_PROP(DamageCauser, AActor);
+
+    // 24.30 removed KillerPlayerState, Tags and DamageCauser from
+    // FFortPlayerDeathReport (it carries KillerPawn/KillerWeapon instead). Reading
+    // a missing reflected property returns offset -1 and used to pass a garbage
+    // FGameplayTagContainer (Data=-1) into ToDeathCause, crashing the host.
+    AFortPlayerPawnAthena* ResolveKillerPawn() const
+    {
+        return HasKillerPawn() ? GetKillerPawn() : nullptr;
+    }
+    AFortPlayerStateAthena* ResolveKillerState() const
+    {
+        if (HasKillerPlayerState())
+            return GetKillerPlayerState();
+        auto KillerPawn = ResolveKillerPawn();
+        return KillerPawn ? (AFortPlayerStateAthena*)KillerPawn->PlayerState : nullptr;
+    }
+    AActor* ResolveDamageCauser() const
+    {
+        if (HasDamageCauser())
+            return GetDamageCauser();
+        auto KillerPawn = ResolveKillerPawn();
+        return KillerPawn ? (AActor*)KillerPawn->CurrentWeapon : nullptr;
+    }
+    FGameplayTagContainer* ResolveTags()
+    {
+        return HasTags() ? &GetTags() : nullptr;
+    }
 };
 
 class UAthenaDanceItemDefinition : public UObject

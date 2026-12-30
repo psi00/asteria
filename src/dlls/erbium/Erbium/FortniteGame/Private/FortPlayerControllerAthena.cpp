@@ -1145,8 +1145,8 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
         }
     }
 
-    auto KillerPlayerState = (AFortPlayerStateAthena*)DeathReport.KillerPlayerState;
-    auto KillerPawn = (AFortPlayerPawnAthena*)DeathReport.KillerPawn;
+    auto KillerPlayerState = DeathReport.ResolveKillerState();
+    auto KillerPawn = DeathReport.ResolveKillerPawn();
     auto KillerPlayerController = KillerPlayerState ? (AFortPlayerControllerAthena*)KillerPlayerState->Owner : nullptr;
 
     if (VersionInfo.FortniteVersion > 1.8 || VersionInfo.EngineVersion >= 4.19)
@@ -1162,11 +1162,20 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
                 PlayerState->DeathInfo.Killer = KillerPlayerState;
             if (FDeathInfo::HasDeathLocation())
                 PlayerState->DeathInfo.DeathLocation = PlayerState->HasPawnDeathLocation() ? PlayerState->PawnDeathLocation : (PlayerController->Pawn ? PlayerController->Pawn->K2_GetActorLocation() : FVector());
+            // 24.30 removed Tags from FFortPlayerDeathReport: use an empty tag
+            // container instead of reading the missing property (offset -1 used to
+            // hand ToDeathCause a Data=-1 container and crash the host).
+            FGameplayTagContainer EmptyDeathTags{};
+            bool HasReportTags = FFortPlayerDeathReport::HasTags();
+            FGameplayTagContainer& DeathTags = HasReportTags ? DeathReport.Tags : EmptyDeathTags;
             if (FDeathInfo::HasDeathTags())
-                PlayerState->DeathInfo.DeathTags = VersionInfo.FortniteVersion >= 11 ? DeathReport.Tags : (PlayerController->Pawn ? *(FGameplayTagContainer*)(__int64(&PlayerController->Pawn->MoveSoundStimulusBroadcastInterval) + 0x10) : FGameplayTagContainer());
+                PlayerState->DeathInfo.DeathTags = VersionInfo.FortniteVersion >= 11 ? DeathTags : (PlayerController->Pawn ? *(FGameplayTagContainer*)(__int64(&PlayerController->Pawn->MoveSoundStimulusBroadcastInterval) + 0x10) : FGameplayTagContainer());
             if (FDeathInfo::HasDeathClassSlot())
                 PlayerState->DeathInfo.DeathClassSlot = -1;
-            PlayerState->DeathInfo.DeathCause = ToDeathCause(PlayerController->Pawn, DeathReport.Tags, PlayerState->DeathInfo.bDBNO);
+            uint8 DeathCause = HasReportTags ? ToDeathCause(PlayerController->Pawn, DeathTags, PlayerState->DeathInfo.bDBNO) : 0;
+            if (!HasReportTags && !KillerPawn && PlayerController->MyFortPawn && PlayerController->MyFortPawn->HasLastFallDistance() && PlayerController->MyFortPawn->LastFallDistance > 0.f)
+                DeathCause = 1; // EDeathCause::FallDamage
+            PlayerState->DeathInfo.DeathCause = DeathCause;
             // PlayerState->DeathInfo.Downer = KillerPlayerState;
             if (FDeathInfo::HasFinisherOrDowner())
                 PlayerState->DeathInfo.FinisherOrDowner = KillerPlayerState ? KillerPlayerState : PlayerState;
@@ -1277,10 +1286,11 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
             PlayerState->OnRep_Place();
 
             AFortWeapon* DamageCauser = nullptr;
+            auto DamageCauserActor = DeathReport.ResolveDamageCauser();
             static auto ProjectileBaseClass = FindClass("FortProjectileBase");
-            if (ProjectileBaseClass && DeathReport.DamageCauser && DeathReport.DamageCauser->IsA(ProjectileBaseClass))
+            if (ProjectileBaseClass && DamageCauserActor && DamageCauserActor->IsA(ProjectileBaseClass))
             {
-                auto Owner = DeathReport.DamageCauser->Owner;
+                auto Owner = DamageCauserActor->Owner;
 
                 if (Owner && Owner->Cast<AFortWeapon>())
                     DamageCauser = (AFortWeapon*)Owner;
@@ -1289,7 +1299,7 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
                 else if (auto Pawn = Owner ? Owner->Cast<AFortPlayerPawnAthena>() : nullptr)
                     DamageCauser = (AFortWeapon*)Pawn->CurrentWeapon;
             }
-            else if (auto Weapon = DeathReport.DamageCauser ? DeathReport.DamageCauser->Cast<AFortWeapon>() : nullptr)
+            else if (auto Weapon = DamageCauserActor ? DamageCauserActor->Cast<AFortWeapon>() : nullptr)
                 DamageCauser = Weapon;
             if (!RemoveSyndicateHumanFromBotMatch(PlayerController) && RemoveFromAlivePlayers_)
             {
