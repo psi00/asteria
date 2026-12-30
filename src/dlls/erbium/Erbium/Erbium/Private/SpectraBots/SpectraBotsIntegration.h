@@ -339,6 +339,7 @@ namespace SpectraBots
         int Pusher=-1;float PushLog=0; // takes fights to real players instead of looting past them (IsPusher)
         float RoofIdle=0,RoofIdleProbe=0;FVector RoofIdleAnchor{};int RoofDigs=0; // pacing on a roof without getting anywhere: dig down (CheckRoofIdle)
         int DropRegion=-2;
+        bool DropRegionHot=false; // DropRegion came from the chest-derived HotPois table
         std::string TelemetryState;float TelemetryAge=0;int TelemetryFlips=0; // match telemetry: last logged activity
         char LastReason[48]{}; // Investigation D: which cascade branch won this frame (the "why"), shown in the Dev Console.
         std::wstring DisplayName;
@@ -1952,16 +1953,34 @@ namespace SpectraBots
             }
         }
         if(Default) Choices={L"CID_001_Athena_Commando_F_Default",L"CID_002_Athena_Commando_F_Default",L"CID_003_Athena_Commando_F_Default",L"CID_004_Athena_Commando_F_Default",L"CID_005_Athena_Commando_M_Default",L"CID_006_Athena_Commando_M_Default",L"CID_007_Athena_Commando_M_Default",L"CID_008_Athena_Commando_M_Default"};
+        // Newer builds moved/added cosmetics: use the build's own registry outfit list instead
+        // of the old hard-coded Season 1-6 CIDs, which mostly no longer load on 24.30.
+        if(!Default && ForcedOutfit.empty()){
+            const auto& Registry=BotRegistryOutfits();
+            std::vector<std::wstring> Picks;
+            for(auto& [Path,N]:Registry)if(!SyndicateJunkCosmetic(N))Picks.push_back(N);
+            if(!Picks.empty()){
+                std::shuffle(Picks.begin(),Picks.end(),OutfitRandom);
+                if(Picks.size()>80)Picks.resize(80);
+                Choices=Picks;
+            }
+        }
         std::shuffle(Choices.begin(), Choices.end(), OutfitRandom);
         if(!ForcedOutfit.empty()){Choices={ForcedOutfit};SelectedSkin.clear();}
+        static int ModernWhy=0;
         for (const auto& Name : Choices)
         {
             if (Name == SelectedSkin) continue;
             auto Path = L"/Game/Athena/Items/Cosmetics/Characters/" + Name + L"." + Name;
             auto Outfit = BotFindObject<UAthenaCharacterItemDefinition>(Path.c_str());
+            if (!Outfit) {
+                auto RegistryPath=SyndicateRegistryOutfitPath(std::string(Name.begin(),Name.end()));
+                if(!RegistryPath.empty() && RegistryPath!=Path){Path=RegistryPath;Outfit=BotFindObject<UAthenaCharacterItemDefinition>(Path.c_str());}
+            }
             if (!Outfit) Outfit = (UAthenaCharacterItemDefinition*)LoadBotAsset(Path.c_str(), UAthenaCharacterItemDefinition::StaticClass());
+            if (!Outfit) { if(ModernWhy++<4)AppendBotLog(("outfit: " + std::string(Name.begin(),Name.end()) + " not found\n").c_str()); continue; }
             auto Hero = Outfit ? Outfit->HeroDefinition : nullptr;
-            if (!Hero) continue;
+            if (!Hero) { if(ModernWhy++<4)AppendBotLog(("outfit: " + std::string(Name.begin(),Name.end()) + " has no hero\n").c_str()); continue; }
             const UObject* Parts[6]{};
             for (auto& SoftSpec : Hero->Specializations){
                 auto Spec=SoftSpec.Get();if(!Spec)Spec=(const UFortHeroSpecialization*)LoadBotAsset(SoftSpec.ObjectID.AssetPathName.ToWString().c_str(),UFortHeroSpecialization::StaticClass());
@@ -1969,7 +1988,7 @@ namespace SpectraBots
                     if(Part && Part->CharacterPartType<6)Parts[Part->CharacterPartType]=Part;
                 }
             }
-            if (!Parts[0] || !Parts[1]) continue;
+            if (!Parts[0] || !Parts[1]) { if(ModernWhy++<4)AppendBotLog(("outfit: " + std::string(Name.begin(),Name.end()) + " parts did not load\n").c_str()); continue; }
             if(Season5Like() && !Default){
                 static const wchar_t* Backpacks[]={L"BID_071_VikingFemale",L"BID_072_VikingMale",L"BID_073_DarkViking",L"BID_074_LifeguardFemale",L"BID_075_TacticalBadass",L"BID_076_Shark",L"BID_077_WeGame",L"BID_078_StreetRacerCobraFemale",L"BID_079_Penguin",L"BID_080_StreetRacerCobraMale",L"BID_081_ScubaMale",L"BID_082_ScubaFemale",L"BID_083_LifeguardMale",L"BID_084_Birthday2018",L"BID_085_ModernMilitary"};
                 auto Id=Backpacks[rand()%std::size(Backpacks)];auto Path=std::wstring(L"/Game/Athena/Items/Cosmetics/Backpacks/")+Id+L"."+Id;
@@ -3026,6 +3045,12 @@ namespace SpectraBots
                     if(!Inside){H.Weight=1;Towns.push_back(H);}}
                 HotPresetCount=HotPresetRadius.size();List=Towns;Total=0;for(auto& H:List)Total+=H.Weight;}}
         HotPois=List;HotPoiReady=true;
+        // Chapter 4+ has no usable BuildingFoundation POI markers on the server: mirror the
+        // chest-derived town centres into PoiSpots so fallbacks/late game have map anchors.
+        if(PoiSpots.size()<3){
+            PoiSpots.clear();for(auto& H:HotPois)PoiSpots.push_back(H.Center);
+            PoiSpotsScanned=!PoiSpots.empty();
+        }
         const int Count=(std::max)(1,DesiredBotCount()+8);HotAssign.assign(Count,-1);
         const int HotShare=std::wstring(FConfiguration::Playlist).find(L"ShowdownAlt")!=std::wstring::npos?45:EarlyChapterOne()?92:80; // Arena lands spread out
         // Each spot takes at most a town-sized group (a 99-bot lobby put 27 bots in Retail Row and 23 in Salty
@@ -3191,8 +3216,9 @@ namespace SpectraBots
         FVector ZoneCenter{};float ZoneRadius=0;const bool CircleDrop=CircleDropMode();const bool Fifty=CircleDrop && CircleLandingZone(ZoneCenter,ZoneRadius);
         Bot* SquadAnchor=nullptr;
         if(!FiftyTeamMode())for(auto& Other:Bots)if(&Other!=&B && Other.PoiChosen && Other.State && B.State && Other.State->TeamIndex==B.State->TeamIndex){SquadAnchor=&Other;break;}
-        if(!CircleDrop && B.FillOriginalTeam<0 && B.DropRegion==-2){
+        if(!CircleDrop && B.FillOriginalTeam<0 && (B.DropRegion==-2 || (HotPoiReady && !B.DropRegionHot))){
             B.DropRegion=AssignedDropRegion(int(&B-Bots.data()),DesiredBotCount());
+            B.DropRegionHot=HotPoiReady;
             if(SquadAnchor && SquadAnchor->DropRegion!=-2)B.DropRegion=SquadAnchor->DropRegion;
             if(LegacyCertBotSeason() && !HotPoiReady && B.DropRegion==0)B.DropRegion=-1;
         }
@@ -3213,6 +3239,28 @@ namespace SpectraBots
         auto Available=[&](FVector P){
             for(auto& Other:Bots)if(&Other!=&B && Other.PoiChosen && FlatDistance(P,Other.LandSpot)<1200.f)return false; // a house or two apart
             return true;
+        };
+        // Generic dry-ground probe used when a town has no streamed chests / accessible attic. Keeps
+        // every bot on its own spot instead of piling them onto the bus or one another at the last second.
+        auto TryGroundSpot=[&](FVector Center,float Radius)->bool{
+            for(int Try=0;Try<64;++Try){
+                const double A=(OutfitRandom()%3600)/10.0*3.14159265/180;
+                const double R=Try==0?0.0:double(Radius)*sqrt(double(OutfitRandom()%1000)/1000.0);
+                FVector Q=Center;Q.X+=float(cos(A)*R);Q.Y+=float(sin(A)*R);
+                if(HasRoamBounds && Q.X>=RoamMinX-5000 && Q.X<=RoamMaxX+5000 && Q.Y>=RoamMinY-5000 && Q.Y<=RoamMaxY+5000)continue;
+                if(!Available(Q))continue;
+                auto Top=Q,Bottom=Q;Top.Z+=4000.f;Bottom.Z-=12000.f;
+                bool Hit=false;FVector Ground{},Normal{};AActor* Surf=nullptr;
+                if(!ProbeGround(B.Pawn,Top,Bottom,30,Hit,Ground,Normal,&Surf) || !Hit || Normal.Z<.75f)continue;
+                if(HasRoamBounds && Ground.X>=RoamMinX-5000 && Ground.X<=RoamMaxX+5000 && Ground.Y>=RoamMinY-5000 && Ground.Y<=RoamMaxY+5000)continue;
+                if(Surf){
+                    const std::string Nm=std::string(Surf->Name.ToString().c_str())+Surf->Class->Name.ToString().c_str();
+                    if(Nm.find("Water")!=std::string::npos || Nm.find("water")!=std::string::npos || Nm.find("Lava")!=std::string::npos || Nm.find("lava")!=std::string::npos)continue;
+                }
+                if(!Available(Ground))continue;
+                B.LandSpot=Ground;B.PoiChosen=true;B.LandingChest={};B.RoofDrop=false;return true;
+            }
+            return false;
         };
         std::vector<ABuildingContainer*> Choices;
         std::unordered_map<ABuildingContainer*,FVector> Positions;
@@ -3318,6 +3366,32 @@ namespace SpectraBots
                 bool Hit=false;FVector Ground{},Normal{};
                 if(ProbeGround(B.Pawn,Top,Bottom,30,Hit,Ground,Normal) && Hit && Normal.Z>.8f && Available(Ground)){B.LandSpot=Ground;B.PoiChosen=true;B.LandingChest={};return true;}
             }
+        }
+        // Last-resort ground spots for normal battle royale: streamed chests can be sparse when the
+        // bus starts. Prefer the bot's assigned town, then the least crowded town, then any cached
+        // chest / POI spot. This keeps the drop spread across the map and never sends everyone to
+        // the same spot under the bus.
+        if(!CircleDrop && !B.PoiChosen){
+            if(HotPoiReady && !HotPois.empty()){
+                if(B.DropRegion>=0 && B.DropRegion<(int)HotPois.size() && TryGroundSpot(HotPois[B.DropRegion].Center,6500.f)){
+                    AppendBotLog("poi fallback: ground near assigned town\n");return true;
+                }
+                std::vector<int> Order(HotPois.size());for(size_t I=0;I<HotPois.size();++I)Order[I]=int(I);
+                std::shuffle(Order.begin(),Order.end(),OutfitRandom);
+                std::stable_sort(Order.begin(),Order.end(),[&](int A,int C){
+                    auto Count=[&](int Idx){int N=0;for(auto& Other:Bots)if(&Other!=&B && Other.PoiChosen && FlatDistance(HotPois[Idx].Center,Other.LandSpot)<8000.0)++N;return N;};
+                    return Count(A)<Count(C);
+                });
+                for(int Idx:Order)if(TryGroundSpot(HotPois[Idx].Center,6500.f)){
+                    char L[160];snprintf(L,sizeof(L),"poi fallback: ground near town %d\n",Idx);AppendBotLog(L);return true;
+                }
+            }
+            std::vector<FVector> Spots;
+            for(auto& E:Cached){auto C=E.Chest.Get();if(C && !C->bActorIsBeingDestroyed && !C->bAlreadySearched)Spots.push_back(E.Position);}
+            std::shuffle(Spots.begin(),Spots.end(),OutfitRandom);
+            for(auto& P:Spots)if(TryGroundSpot(P,3000.f)){AppendBotLog("poi fallback: ground near cached chest\n");return true;}
+            std::shuffle(PoiSpots.begin(),PoiSpots.end(),OutfitRandom);
+            for(auto P:PoiSpots)if(TryGroundSpot(P,3500.f)){AppendBotLog("poi fallback: ground near POI spot\n");return true;}
         }
         return false;
     }
@@ -3747,9 +3821,29 @@ namespace SpectraBots
                 Bus.Z=(std::max)(HaveHuman?double(HumanAt.Z):0.0,15000.0);
             }
             if (!B.PoiChosen && !ChooseLandingPoi(B, Bus)) {
-                if(!CircleDropMode() && B.DropRegion<0 && Close-Now<8.f && !PoiSpots.empty()){B.LandSpot=PoiSpots[OutfitRandom()%PoiSpots.size()];B.PoiChosen=true;AppendBotLog("bus: forcing final-window jump toward map POI\n");}
-                // Never ride the bus to the end: the game's forced eject of a bot crashed Season 8.
-                else if(!CircleDropMode() && Close-Now<10.f){B.LandSpot=PoiSpots.empty()?Bus:PoiSpots[OutfitRandom()%PoiSpots.size()];if(PoiSpots.empty())B.LandSpot.Z=0;B.PoiChosen=true;AppendBotLog("bus: no reachable POI; jumping before the drop zone closes\n");}
+                if(!CircleDropMode() && Close-Now<10.f){
+                    bool Picked=false;
+                    if(HotPoiReady && !HotPois.empty()){
+                        int Best=-1;double BestGap=-1;
+                        for(size_t I=0;I<HotPois.size();++I){
+                            double Gap=1e9;
+                            for(auto& Other:Bots)if(&Other!=&B && Other.PoiChosen)Gap=(std::min)(Gap,FlatDistance(HotPois[I].Center,Other.LandSpot));
+                            Gap+=double(OutfitRandom()%1000)/100.0;
+                            if(Gap>BestGap){BestGap=Gap;Best=int(I);}
+                        }
+                        if(Best>=0){B.LandSpot=HotPois[Best].Center;B.LandSpot.Z=0;B.PoiChosen=true;Picked=true;AppendBotLog("bus: final-window drop toward least crowded town center\n");}
+                    }
+                    if(!Picked && !PoiSpots.empty()){
+                        std::vector<FVector> Choices=PoiSpots;std::shuffle(Choices.begin(),Choices.end(),OutfitRandom);
+                        int Best=-1;double BestGap=-1;
+                        for(size_t I=0;I<Choices.size();++I){
+                            double Gap=1e9;for(auto& Other:Bots)if(&Other!=&B && Other.PoiChosen)Gap=(std::min)(Gap,FlatDistance(Choices[I],Other.LandSpot));
+                            if(Gap>BestGap){BestGap=Gap;Best=int(I);}
+                        }
+                        B.LandSpot=Choices[Best];B.LandSpot.Z=0;B.PoiChosen=true;Picked=true;AppendBotLog("bus: forcing final-window jump toward map POI\n");
+                    }
+                    if(!Picked){B.LandSpot=Bus;B.LandSpot.Z=0;B.PoiChosen=true;AppendBotLog("bus: no reachable POI; jumping before the drop zone closes\n");}
+                }
                 // 50v50: land inside the first circle (or, without one, anywhere loot is) instead of
                 // waiting on the bus until the failsafe removes the bot.
                 else if(CircleDropMode()){
@@ -13428,6 +13522,7 @@ for(auto T=(const UStruct*)V->Class;T;T=T->GetSuper())Dump(T);
             if(World && GS)UpdateManagedMatchLifecycle(World,GS,DeltaSeconds);
             return;
         }
+        EnsureHotPois(); // chest-derived town map, ready before the bus so drop regions are final
         UpdateStormSurge(DeltaSeconds);
         LateGameBusFailsafe();
         LateGameStormFix();
