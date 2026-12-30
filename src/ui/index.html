@@ -42,9 +42,18 @@
     </fieldset>
 
     <fieldset>
-      <legend>Play</legend>
-      <button id="playBtn" class="play">Play</button>
+      <legend>Match</legend>
+      <label>Gamemode
+        <select id="playlistSel">
+          <option value="playlist_defaultsolo">Solo</option>
+          <option value="playlist_defaultduo">Duo</option>
+          <option value="playlist_trios">Trios</option>
+          <option value="playlist_defaultsquad">Squad</option>
+        </select>
+      </label>
+      <button id="playBtn" class="play">Ready Up</button>
       <button id="stopBtn">Stop</button>
+      <div class="hint">Ready Up starts the backend, starts the headless host for the selected mode, and launches the game. The host stays on this mode; after a match it recycles for the next queue.</div>
       <div id="playStatus" class="status">-</div>
     </fieldset>
 

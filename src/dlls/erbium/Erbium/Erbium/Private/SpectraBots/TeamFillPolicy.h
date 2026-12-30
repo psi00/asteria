@@ -17,7 +17,7 @@ struct Bot {int Team;int OriginalTeam;};
 inline std::map<int,int> OpenSlots(const std::vector<Human>& Humans,int Size){
  std::map<int,int> Count,Extra;std::map<int,bool> Allowed;
  for(auto H:Humans){if(!Count.count(H.Team))Allowed[H.Team]=true;++Count[H.Team];Allowed[H.Team]=Allowed[H.Team]&&H.Fill;Extra[H.Team]+=H.Extra;}
- std::map<int,int> Slots;if(Size!=2&&Size!=4)return Slots;
+ std::map<int,int> Slots;if(Size<2||Size>4)return Slots;
  for(auto C:Count){if(C.second>=Size)continue;
   if(Allowed[C.first])Slots[C.first]=Size-C.second;
   else if(Extra[C.first]>0)Slots[C.first]=(std::min)(Size-C.second,Extra[C.first]);}

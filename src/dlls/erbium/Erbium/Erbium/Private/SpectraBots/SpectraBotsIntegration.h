@@ -201,8 +201,8 @@ namespace SpectraBots
         // 4.00 does not expose the later GameMode DBNO flag. Use the server-selected playlist.
         if(SharedBotSeason()){
             std::wstring Playlist=FConfiguration::Playlist;
-            if(Playlist.find(L"Playlist_DefaultDuo")!=std::wstring::npos || Playlist.find(L"Playlist_DefaultSquad")!=std::wstring::npos)return true;
-            if(Playlist.find(L"Playlist_DefaultSolo")!=std::wstring::npos)return false;
+            if(Playlist.find(L"Duo")!=std::wstring::npos || Playlist.find(L"Squad")!=std::wstring::npos || Playlist.find(L"Trios")!=std::wstring::npos)return true;
+            if(Playlist.find(L"Solo")!=std::wstring::npos)return false;
         }
         return Mode && Mode->HasbEnableDBNO() && Mode->bEnableDBNO;
     }
@@ -7244,7 +7244,7 @@ namespace SpectraBots
         // separate step. Pure SyndicateReboot logic; nothing here touches the van or respawn.
         if(B.State){
             std::wstring PL=FConfiguration::Playlist;
-            const bool TeamMode=FiftyTeamMode() || PL.find(L"Duo")!=std::wstring::npos || PL.find(L"Squad")!=std::wstring::npos;
+            const bool TeamMode=FiftyTeamMode() || PL.find(L"Duo")!=std::wstring::npos || PL.find(L"Squad")!=std::wstring::npos || PL.find(L"Trios")!=std::wstring::npos;
             if(RebootSquads.Supported(VersionInfo.FortniteVersion,TeamMode)){
                 const int Team=B.State->TeamIndex;
                 FVector DL=B.Pawn?B.Pawn->K2_GetActorLocation():FVector{};
@@ -12365,8 +12365,8 @@ for(auto T=(const UStruct*)V->Class;T;T=T->GetSuper())Dump(T);
         if(FiftyTeamMode() || (!SyndicateDBNO::RecoverySupported()) || !Warmup)return;
         static float Wait=0;Wait-=DT;if(!TestHumans && Wait>0)return;Wait=.5f;
         auto Net=World?(UNetDriver*)World->NetDriver:nullptr;if(!Net)return;
-        std::wstring Playlist=FConfiguration::Playlist;std::string Mode=Playlist.find(L"Duo")!=std::wstring::npos?"duo":Playlist.find(L"Squad")!=std::wstring::npos?"squad":"solo";
-        int Size=Mode=="duo"?2:Mode=="squad"?4:1;
+        std::wstring Playlist=FConfiguration::Playlist;bool Trios=Playlist.find(L"Trios")!=std::wstring::npos;std::string Mode=Trios?"trios":Playlist.find(L"Duo")!=std::wstring::npos?"duo":Playlist.find(L"Squad")!=std::wstring::npos?"squad":"solo";
+        int Size=Mode=="duo"?2:Mode=="trios"?3:Mode=="squad"?4:1;
         wchar_t Ready[32768]{};if(!GetEnvironmentVariableW(L"TILTED_SERVER_READY_FILE",Ready,32768))return;
         auto Folder=std::filesystem::path(Ready).parent_path()/L"team-fill";
         std::vector<SyndicateTeamFill::Human> Humans;std::map<int,std::vector<std::pair<std::wstring,std::wstring>>> PartyBots;

@@ -18,8 +18,38 @@
 #pragma comment(lib, "Crypt32.lib")
 #pragma comment(lib, "Normaliz.lib")
 
+static void ApplySelectedPlaylistFromEnv()
+{
+    wchar_t Selected[512]{};
+    if (!GetEnvironmentVariableW(L"TILTED_PLAYLIST", Selected, 512) || !Selected[0])
+        return;
+    auto Is = [&](const wchar_t* Value) { return _wcsicmp(Selected, Value) == 0; };
+    static std::wstring RawStorage;
+    auto SetRaw = [&]() { RawStorage = Selected; FConfiguration::Playlist = RawStorage.c_str(); };
+    if (Is(L"solo") || Is(L"Playlist_DefaultSolo") || Is(L"/Game/Athena/Playlists/Playlist_DefaultSolo.Playlist_DefaultSolo"))
+        FConfiguration::Playlist = L"/Game/Athena/Playlists/Playlist_DefaultSolo.Playlist_DefaultSolo";
+    else if (Is(L"duo") || Is(L"duos") || Is(L"Playlist_DefaultDuo") || Is(L"/Game/Athena/Playlists/Playlist_DefaultDuo.Playlist_DefaultDuo"))
+        FConfiguration::Playlist = L"/Game/Athena/Playlists/Playlist_DefaultDuo.Playlist_DefaultDuo";
+    else if (Is(L"trio") || Is(L"trios") || Is(L"Playlist_Trios") || Is(L"/Game/Athena/Playlists/Playlist_Trios.Playlist_Trios"))
+        FConfiguration::Playlist = L"/Game/Athena/Playlists/Playlist_Trios.Playlist_Trios";
+    else if (Is(L"squad") || Is(L"squads") || Is(L"Playlist_DefaultSquad") || Is(L"/Game/Athena/Playlists/Playlist_DefaultSquad.Playlist_DefaultSquad"))
+        FConfiguration::Playlist = L"/Game/Athena/Playlists/Playlist_DefaultSquad.Playlist_DefaultSquad";
+    else if (Is(L"arenasolo") || Is(L"Playlist_ShowdownAlt_Solo") || Is(L"/Game/Athena/Playlists/Showdown/Playlist_ShowdownAlt_Solo.Playlist_ShowdownAlt_Solo"))
+        FConfiguration::Playlist = L"/Game/Athena/Playlists/Showdown/Playlist_ShowdownAlt_Solo.Playlist_ShowdownAlt_Solo";
+    else if (Is(L"arenaduo") || Is(L"arenaduos") || Is(L"Playlist_ShowdownAlt_Duos") || Is(L"/Game/Athena/Playlists/Showdown/Playlist_ShowdownAlt_Duos.Playlist_ShowdownAlt_Duos"))
+        FConfiguration::Playlist = L"/Game/Athena/Playlists/Showdown/Playlist_ShowdownAlt_Duos.Playlist_ShowdownAlt_Duos";
+    else if (Is(L"arenatrio") || Is(L"arenatrios") || Is(L"Playlist_ShowdownAlt_Trios") || Is(L"/Game/Athena/Playlists/Showdown/Playlist_ShowdownAlt_Trios.Playlist_ShowdownAlt_Trios"))
+        FConfiguration::Playlist = L"/Game/Athena/Playlists/Showdown/Playlist_ShowdownAlt_Trios.Playlist_ShowdownAlt_Trios";
+    else if (Is(L"arenasquad") || Is(L"arenasquads") || Is(L"Playlist_ShowdownAlt_Squads") || Is(L"/Game/Athena/Playlists/Showdown/Playlist_ShowdownAlt_Squads.Playlist_ShowdownAlt_Squads"))
+        FConfiguration::Playlist = L"/Game/Athena/Playlists/Showdown/Playlist_ShowdownAlt_Squads.Playlist_ShowdownAlt_Squads";
+    else
+        SetRaw();
+}
+
 void Main()
 {
+    ApplySelectedPlaylistFromEnv();
+
     if constexpr (!FConfiguration::bGUI)
         AllocConsole();
 

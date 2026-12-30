@@ -117,15 +117,56 @@ void StreamAdditionalPlaylistLevels(AFortGameStateAthena* _this)
                 StreamLevel(AdditionalLevel, false);
 }
 
+static const UFortPlaylistAthena* ResolveConfiguredPlaylist()
+{
+    const wchar_t* Configured = FConfiguration::Playlist;
+    if (!Configured || !Configured[0])
+        return nullptr;
+    if (auto Playlist = FindObject<UFortPlaylistAthena>(Configured))
+        return Playlist;
+    std::wstring Wide(Configured);
+    std::wstring Short = Wide;
+    auto Dot = Wide.find_last_of(L'.');
+    auto Slash = Wide.find_last_of(L'/');
+    if (Dot != std::wstring::npos && (Slash == std::wstring::npos || Dot > Slash))
+        Short = Wide.substr(Dot + 1);
+    std::string Name(Short.begin(), Short.end());
+    if (auto Playlist = TUObjectArray::FindObject<UFortPlaylistAthena>(Name.c_str()))
+        return Playlist;
+    if (Short.rfind(L"Playlist_", 0) == 0)
+    {
+        std::wstring File = Short + L"." + Short;
+        for (auto Folder : { L"/Game/Athena/Playlists/", L"/Game/Athena/Playlists/Showdown/", L"/Game/Athena/Playlists/Trios/" })
+        {
+            std::wstring Candidate = std::wstring(Folder) + File;
+            if (auto Playlist = FindObject<UFortPlaylistAthena>(Candidate.c_str()))
+                return Playlist;
+        }
+    }
+    return nullptr;
+}
+
 void SetupPlaylist(AFortGameMode* GameMode, AFortGameStateAthena* GameState)
 {
-    auto Playlist = FindObject<UFortPlaylistAthena>(FConfiguration::Playlist);
+    auto Playlist = ResolveConfiguredPlaylist();
 
     if (!Playlist)
         Playlist = FindObject<UFortPlaylistAthena>(L"/Game/Athena/Playlists/Playlist_DefaultSolo.Playlist_DefaultSolo");
 
     if (Playlist)
     {
+        if (Playlist->HasMaxSquadSize())
+        {
+            std::wstring Selected = FConfiguration::Playlist;
+            if (Selected.find(L"Trios") != std::wstring::npos)
+                Playlist->MaxSquadSize = 3;
+            else if (Selected.find(L"Duo") != std::wstring::npos)
+                Playlist->MaxSquadSize = 2;
+            else if (Selected.find(L"Squad") != std::wstring::npos)
+                Playlist->MaxSquadSize = 4;
+            else if (Selected.find(L"Solo") != std::wstring::npos)
+                Playlist->MaxSquadSize = 1;
+        }
         if (FConfiguration::bForceRespawns)
         {
             if (Playlist->HasbRespawnInAir())
@@ -366,7 +407,7 @@ void AFortGameMode::ReadyToStartMatch_(UObject* Context, FFrame& Stack, bool* Re
         if (VersionInfo.FortniteVersion > 4.0 /* && VersionInfo.EngineVersion != 4.25*/)
             SetupPlaylist(GameMode, GameState);
 
-        auto Playlist = FindObject<UFortPlaylistAthena>(FConfiguration::Playlist);
+        auto Playlist = ResolveConfiguredPlaylist();
 
         if (!Playlist)
             Playlist = FindObject<UFortPlaylistAthena>(L"/Game/Athena/Playlists/Playlist_DefaultSolo.Playlist_DefaultSolo");
@@ -1833,7 +1874,7 @@ void AFortGameMode::FinishWorldInitialization(AFortGameMode* _this, AActor* Worl
         }
     };
 
-    auto Playlist = FindObject<UFortPlaylistAthena>(FConfiguration::Playlist);
+    auto Playlist = ResolveConfiguredPlaylist();
 
     if (!Playlist)
         Playlist = FindObject<UFortPlaylistAthena>(L"/Game/Athena/Playlists/Playlist_DefaultSolo.Playlist_DefaultSolo");

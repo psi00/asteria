@@ -21,6 +21,50 @@ const LOG_LIMIT: usize = 1200;
 const FLTOKEN: &str = "3db3ba5dcbd2e16703f3978d";
 const CALDERA: &str = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJhY2NvdW50X2lkIjoiYmU5ZGE1YzJmYmVhNDQwN2IyZjQwZWJhYWQ4NTlhZDQiLCJnZW5lcmF0ZWQiOjE2Mzg3MTcyNzgsImNhbGRlcmFHdWlkIjoiMzgxMGI4NjMtMmE2NS00NDU3LTliNTgtNGRhYjNiNDgyYTg2IiwiYWNQcm92aWRlciI6IkVhc3lBbnRpQ2hlYXQiLCJub3RlcyI6IiIsImZhbGxiYWNrIjpmYWxzZX0.VAWQB67RTxhiWOxx7DBjnzDnXyyEnX7OljJm-j2d88G_WgwQ9wrE6lwMEHZHjBd1ISJdUO1UVUqkfLdU5nofBQ";
 
+const DEFAULT_PLAYLIST: &str = "/Game/Athena/Playlists/Playlist_DefaultSolo.Playlist_DefaultSolo";
+const DEFAULT_PLAYLIST_ID: &str = "playlist_defaultsolo";
+const PLAYLIST_IDS: [&str; 8] = [
+    "playlist_defaultsolo",
+    "playlist_defaultduo",
+    "playlist_trios",
+    "playlist_defaultsquad",
+    "playlist_showdownalt_solo",
+    "playlist_showdownalt_duos",
+    "playlist_showdownalt_trios",
+    "playlist_showdownalt_squads",
+];
+
+fn normalize_playlist_id(input: &str) -> Result<String, String> {
+    let v = input.trim().to_ascii_lowercase();
+    if PLAYLIST_IDS.contains(&v.as_str()) {
+        Ok(v)
+    } else {
+        Err(format!("unknown playlist id '{input}'"))
+    }
+}
+
+fn backend_json_post(port: u16, path: &str, body: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().map_err(|e: std::net::AddrParseError| e.to_string())?;
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
+        .map_err(|e| format!("connect 127.0.0.1:{port}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(5000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(3000)));
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let status = text.lines().next().unwrap_or("");
+    if !(status.contains(" 200 ") || status.ends_with(" 200")) {
+        return Err(format!("backend {path} failed: {} {}", status, text.chars().take(200).collect::<String>()));
+    }
+    Ok(text.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+}
+
 const OPTIONAL_CLIENT_DLLS: [&str; 6] = [
     "ErbiumClient.dll",
     "SyndicateClient.dll",
@@ -42,6 +86,7 @@ struct Config {
     selected_user: String,
     game_dir: String,
     dlls_dir: String,
+    playlist_id: String,
 }
 
 impl Default for Config {
@@ -58,6 +103,7 @@ impl Default for Config {
             selected_user: String::new(),
             game_dir,
             dlls_dir,
+            playlist_id: DEFAULT_PLAYLIST_ID.to_string(),
         }
     }
 }
@@ -82,6 +128,7 @@ struct StateView {
     game_port: u16,
     users: Vec<String>,
     selected_user: String,
+    playlist_id: String,
     game_dir: String,
     game_ok: bool,
     dlls_dir: String,
@@ -251,6 +298,9 @@ fn load_config() -> Config {
     }
     if cfg.dlls_dir.trim().is_empty() {
         cfg.dlls_dir = default_dlls_dir();
+    }
+    if normalize_playlist_id(&cfg.playlist_id).is_err() {
+        cfg.playlist_id = DEFAULT_PLAYLIST_ID.to_string();
     }
     cfg
 }
@@ -463,6 +513,7 @@ fn build_state(state: &AppState) -> StateView {
         game_port: cfg.game_port,
         users: cfg.users,
         selected_user: cfg.selected_user,
+        playlist_id: cfg.playlist_id,
         game_dir: cfg.game_dir,
         game_ok,
         dlls_dir: cfg.dlls_dir,
@@ -1041,6 +1092,18 @@ fn read_restart_request(path: &Path) -> Option<(u32, String)> {
     Some((pid, reason))
 }
 
+fn read_playlist_request(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let value = text.trim();
+    if value.len() < 8 || value.len() > 512 || !value.starts_with("/Game/") {
+        return None;
+    }
+    if value.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    Some(value.to_string())
+}
+
 /// Start (or restart) the headless Erbium host and attach its startup pipeline.
 /// Returns the new host pid.
 #[allow(clippy::too_many_arguments)]
@@ -1054,10 +1117,12 @@ fn start_host(
     server_dir: &Path,
     users_dir: &Path,
     sequence: u32,
+    playlist: &str,
 ) -> Result<u32, String> {
     let _ = fs::remove_file(server_dir.join("ready.pid"));
     let _ = fs::remove_file(server_dir.join("restart.request"));
     let _ = fs::remove_file(server_dir.join("restart.request.tmp"));
+    let _ = fs::remove_file(server_dir.join("playlist.active"));
     let _ = fs::remove_file(server_dir.join("occupancy.json"));
 
     let run_id = random_hex(32);
@@ -1097,7 +1162,7 @@ fn start_host(
         .arg(format!("-AsteriaHostRun={run_id}"))
         .arg(format!("-SyndicateServerRun={run_id}"))
         .arg(format!("-UserDir={}", users_dir.display()))
-        .env("TILTED_PLAYLIST", "solo")
+        .env("TILTED_PLAYLIST", playlist)
         .env("TILTED_BOT_COUNT", "99")
         .env("TILTED_BOT_SKILL", "medium")
         .env("TILTED_SERVER_READY_FILE", server_dir.join("ready.pid"))
@@ -1135,6 +1200,8 @@ fn start_host(
     let host_log_clone = host_log.clone();
     let host_marker = format!("-AsteriaHostRun={run_id}");
     let host_log_dir = log_dir.to_path_buf();
+    let active_file = server_dir.join("playlist.active");
+    let active_playlist = playlist.to_string();
     thread::spawn(move || {
         host_pipeline(
             host_app,
@@ -1145,6 +1212,8 @@ fn start_host(
             host_dlls,
             host_cfg,
             host_log_dir,
+            active_file,
+            active_playlist,
         );
     });
     Ok(host_pid)
@@ -1156,34 +1225,94 @@ fn host_restart_watcher(
     game_exe: PathBuf,
     dlls: PathBuf,
     log_dir: PathBuf,
-    initial_pid: u32,
 ) {
     let state = app.state::<AppState>();
     let server_dir = PathBuf::from(&cfg.runtime_dir).join("Server");
     let users_dir = PathBuf::from(&cfg.runtime_dir).join("UserData");
     let request_path = server_dir.join("restart.request");
-    let mut current_pid = initial_pid;
-    let mut sequence = 1u32;
+    let playlist_request_path = server_dir.join("playlist.request");
+    let active_path = server_dir.join("playlist.active");
+    let occupancy_path = server_dir.join("occupancy.json");
+    let ready_path = server_dir.join("ready.pid");
+    let mut current_pid: Option<u32> = None;
+    let mut current_playlist: Option<String> = None;
+    let mut sequence = 0u32;
     loop {
         thread::sleep(Duration::from_millis(500));
-        if !child_running(&state, "game")
-            || !child_running(&state, "backend")
-            || !inject::process_alive(current_pid)
-        {
+        if !child_running(&state, "game") || !child_running(&state, "backend") {
             break;
         }
-        let Some((pid, reason)) = read_restart_request(&request_path) else {
+        let host_alive = current_pid.map(inject::process_alive).unwrap_or(false);
+        if current_pid.is_some() && !host_alive {
+            log_line(&state, "host: process exited; waiting for next match request");
+            current_pid = None;
+        }
+        if playlist_request_path.is_file() {
+            let requested = read_playlist_request(&playlist_request_path);
+            let _ = fs::remove_file(&playlist_request_path);
+            if let Some(playlist) = requested {
+                let needs_start = current_pid.is_none()
+                    || current_playlist.as_deref() != Some(playlist.as_str());
+                if needs_start {
+                    if let Some(old_pid) = current_pid {
+                        log_line(&state, format!("host: switching playlist to {playlist}"));
+                        let _ = fs::remove_file(&active_path);
+                        let _ = fs::remove_file(&occupancy_path);
+                        let _ = fs::remove_file(&ready_path);
+                        kill_child_pid(&state, "host", old_pid);
+                        current_pid = None;
+                    } else {
+                        log_line(&state, format!("host: starting for playlist {playlist}"));
+                    }
+                    if !child_running(&state, "game") || !child_running(&state, "backend") {
+                        break;
+                    }
+                    sequence += 1;
+                    match start_host(
+                        &app,
+                        &state,
+                        &cfg,
+                        &game_exe,
+                        &dlls,
+                        &log_dir,
+                        &server_dir,
+                        &users_dir,
+                        sequence,
+                        &playlist,
+                    ) {
+                        Ok(new_pid) => {
+                            current_pid = Some(new_pid);
+                            current_playlist = Some(playlist);
+                            log_line(&state, format!("host: started for playlist (pid {new_pid})"));
+                        }
+                        Err(e) => {
+                            log_line(&state, format!("host: start failed: {e}"));
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        let Some(pid) = current_pid else {
             continue;
         };
-        if pid != current_pid {
-            if !inject::process_alive(pid) {
+        let Some((requested_pid, reason)) = read_restart_request(&request_path) else {
+            continue;
+        };
+        if requested_pid != pid {
+            if !inject::process_alive(requested_pid) {
                 let _ = fs::remove_file(&request_path);
             }
             continue;
         }
         let _ = fs::remove_file(&request_path);
+        let playlist = current_playlist.clone().unwrap_or_else(|| DEFAULT_PLAYLIST.to_string());
         log_line(&state, format!("host: restart requested after {reason}; recycling host"));
-        kill_child_pid(&state, "host", current_pid);
+        let _ = fs::remove_file(&active_path);
+        let _ = fs::remove_file(&occupancy_path);
+        let _ = fs::remove_file(&ready_path);
+        kill_child_pid(&state, "host", pid);
+        current_pid = None;
         if !child_running(&state, "game") || !child_running(&state, "backend") {
             break;
         }
@@ -1198,14 +1327,14 @@ fn host_restart_watcher(
             &server_dir,
             &users_dir,
             sequence,
+            &playlist,
         ) {
             Ok(new_pid) => {
-                current_pid = new_pid;
+                current_pid = Some(new_pid);
                 log_line(&state, format!("host: recycled (pid {new_pid})"));
             }
             Err(e) => {
                 log_line(&state, format!("host: recycle failed: {e}"));
-                break;
             }
         }
     }
@@ -1231,6 +1360,9 @@ fn launch_session(
     let _ = fs::create_dir_all(&server_dir);
     let _ = fs::create_dir_all(&users_dir);
     let _ = fs::remove_file(server_dir.join("ready.pid"));
+    let _ = fs::remove_file(server_dir.join("restart.request"));
+    let _ = fs::remove_file(server_dir.join("playlist.active"));
+    let _ = fs::remove_file(server_dir.join("occupancy.json"));
 
     let common = epic_common_args();
     let eac = eac_args();
@@ -1261,41 +1393,6 @@ fn launch_session(
             }
         }
     }
-
-    // Headless Erbium host.
-    let _ = fs::remove_file(server_dir.join("restart.request"));
-    let host_pid = match start_host(
-        app,
-        state,
-        cfg,
-        game_exe,
-        dlls,
-        &log_dir,
-        &server_dir,
-        &users_dir,
-        1,
-    ) {
-        Ok(pid) => pid,
-        Err(e) => {
-            stop_all_children(state);
-            return Err(e);
-        }
-    };
-    let watcher_app = app.clone();
-    let watcher_cfg = cfg.clone();
-    let watcher_exe = game_exe.to_path_buf();
-    let watcher_dlls = dlls.to_path_buf();
-    let watcher_log_dir = log_dir.clone();
-    thread::spawn(move || {
-        host_restart_watcher(
-            watcher_app,
-            watcher_cfg,
-            watcher_exe,
-            watcher_dlls,
-            watcher_log_dir,
-            host_pid,
-        );
-    });
 
     // Player client with Cobalt injected while still suspended.
     let code = "local";
@@ -1347,6 +1444,7 @@ fn launch_session(
     let client_dlls = dlls.to_path_buf();
     let client_cfg = cfg.clone();
     let client_log_clone = client_log.clone();
+    let client_log_dir = log_dir.clone();
     thread::spawn(move || {
         client_pipeline(
             client_app,
@@ -1355,11 +1453,26 @@ fn launch_session(
             client_log_clone,
             client_dlls,
             client_cfg,
-            log_dir,
+            client_log_dir,
         );
     });
 
     log_line(state, "game: session launched");
+    let watcher_app = app.clone();
+    let watcher_cfg = cfg.clone();
+    let watcher_exe = game_exe.to_path_buf();
+    let watcher_dlls = dlls.to_path_buf();
+    let watcher_log_dir = log_dir.clone();
+    thread::spawn(move || {
+        host_restart_watcher(
+            watcher_app,
+            watcher_cfg,
+            watcher_exe,
+            watcher_dlls,
+            watcher_log_dir,
+        );
+    });
+
     Ok(())
 }
 
@@ -1373,6 +1486,8 @@ fn host_pipeline(
     dlls: PathBuf,
     cfg: Config,
     log_dir: PathBuf,
+    active_file: PathBuf,
+    active_playlist: String,
 ) {
     let state = app.state::<AppState>();
     const FRONTEND: &str = "Bringing World /Game/Maps/Frontend.Frontend up for play";
@@ -1480,6 +1595,7 @@ fn host_pipeline(
             })
             .unwrap_or(false);
         if tcp_port_open(cfg.game_port) || ready_by_file || ready_in_log {
+            let _ = fs::write(&active_file, format!("{host_pid} {active_playlist}\n"));
             log_line(
                 &state,
                 format!(
@@ -1713,6 +1829,27 @@ async fn setup_backend(app: AppHandle, force: bool) -> Result<StateView, String>
 }
 
 #[tauri::command]
+async fn set_playlist(app: AppHandle, playlist_id: String) -> Result<StateView, String> {
+    let id = normalize_playlist_id(&playlist_id)?;
+    let state = app.state::<AppState>();
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.playlist_id = id.clone();
+        save_config(&cfg)?;
+    }
+    log_line(&state, format!("playlist selected: {id}"));
+    let cfg = state.config.lock().unwrap().clone();
+    if child_running(&state, "backend") && tcp_port_open(cfg.port) {
+        let body = serde_json::json!({ "playlistId": id }).to_string();
+        match backend_json_post(cfg.port, "/asteria/match/select", &body) {
+            Ok(_) => log_line(&state, format!("match: backend selection updated to {id}")),
+            Err(e) => log_line(&state, format!("match: backend selection update failed: {e}")),
+        }
+    }
+    Ok(build_state(&app.state::<AppState>()))
+}
+
+#[tauri::command]
 async fn play(app: AppHandle) -> Result<StateView, String> {
     let app2 = app.clone();
     let res = tauri::async_runtime::spawn_blocking(move || {
@@ -1735,6 +1872,15 @@ async fn play(app: AppHandle) -> Result<StateView, String> {
             ));
         }
         start_backend(&app2, &state, &cfg)?;
+        let playlist_id = normalize_playlist_id(&cfg.playlist_id)?;
+        log_line(&state, format!("match: requesting host for {playlist_id}"));
+        let body = serde_json::json!({ "playlistId": playlist_id }).to_string();
+        let _ = fs::remove_file(PathBuf::from(&cfg.runtime_dir).join("Server").join("playlist.request"));
+        if let Err(e) = backend_json_post(cfg.port, "/asteria/match/start", &body) {
+            stop_all_children(&state);
+            return Err(e);
+        }
+        log_line(&state, format!("match: backend accepted {playlist_id}; host will start headless"));
         launch_session(&app2, &state, &cfg, &game_exe, &dlls)?;
         Ok(())
     })
@@ -1788,6 +1934,19 @@ mod tests {
     }
 
     #[test]
+    fn playlist_request_accepts_only_game_paths() {
+        let p = std::env::temp_dir().join(format!("asteria-playlist-{}.txt", std::process::id()));
+        fs::write(&p, " /Game/Athena/Playlists/Playlist_DefaultDuo.Playlist_DefaultDuo\n").unwrap();
+        assert_eq!(
+            read_playlist_request(&p).as_deref(),
+            Some("/Game/Athena/Playlists/Playlist_DefaultDuo.Playlist_DefaultDuo")
+        );
+        fs::write(&p, "C:/Windows/System32/cmd.exe").unwrap();
+        assert_eq!(read_playlist_request(&p), None);
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
     fn ini_updates_existing_and_missing_keys() {
         let input = "[Config]\nbUseConfigDisplayName=false\ndisplayName=LawinServer\n\n[GameServer]\nip=127.0.0.1\nport=7777\n";
         let out = upsert_ini(input, "Config", "bUseConfigDisplayName", "true");
@@ -1817,6 +1976,7 @@ fn main() {
             select_user,
             delete_user,
             setup_backend,
+            set_playlist,
             play,
             stop
         ])
