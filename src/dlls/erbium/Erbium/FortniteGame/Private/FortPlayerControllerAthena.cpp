@@ -3670,10 +3670,22 @@ void AFortPlayerControllerAthena::PostLoadHook()
     Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerPlayEmoteItem"), ServerPlayEmoteItem_);
     Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerPlaySprayItem"), ServerPlayEmoteItem_);
 
-    auto ClientOnPawnDiedAddr =
-        FindFunctionCall(L"ClientOnPawnDied", VersionInfo.EngineVersion == 4.16
-                                                  ? std::vector<uint8_t>{ 0x48, 0x89, 0x54 }
-                                                  : (VersionInfo.FortniteVersion >= 24 && VersionInfo.FortniteVersion < 25 ? std::vector<uint8_t>{ 0x48, 0x8B, 0xC4 } : std::vector<uint8_t>{ 0x48, 0x89, 0x5C }));
+    std::vector<uint8_t> ClientOnPawnDiedPrologue;
+    if (VersionInfo.EngineVersion == 4.16)
+        ClientOnPawnDiedPrologue = { 0x48, 0x89, 0x54 };
+    else if (VersionInfo.FortniteVersion >= 24.30 && VersionInfo.FortniteVersion < 25)
+        // 24.30's function starts with mov [rsp+8],rbx; mov [rsp+0x10],rsi.
+        // Without a matching prologue FindFunctionCall returns the FName reference
+        // itself, hooking mid-instruction so rdx is not the death report and the
+        // crash handler reads a garbage tag container.
+        ClientOnPawnDiedPrologue = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10 };
+    else if (VersionInfo.FortniteVersion >= 24 && VersionInfo.FortniteVersion < 25)
+        ClientOnPawnDiedPrologue = { 0x48, 0x8B, 0xC4 };
+    else
+        ClientOnPawnDiedPrologue = { 0x48, 0x89, 0x5C };
+    auto ClientOnPawnDiedAddr = FindFunctionCall(L"ClientOnPawnDied", ClientOnPawnDiedPrologue);
+    if (ClientOnPawnDiedAddr && memcmp((void*)ClientOnPawnDiedAddr, ClientOnPawnDiedPrologue.data(), ClientOnPawnDiedPrologue.size()) != 0)
+        ClientOnPawnDiedAddr = 0;
     void* ClientOnPawnDiedDetour = MakeStackAlignedDetour((void*)&AFortPlayerControllerAthena::ClientOnPawnDied);
     if (!ClientOnPawnDiedDetour)
         ClientOnPawnDiedDetour = (void*)&AFortPlayerControllerAthena::ClientOnPawnDied;
