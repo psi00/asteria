@@ -2836,29 +2836,87 @@ namespace SpectraBots
     inline bool ArenaMatch(){static UWorld* W=nullptr;static bool Arena=false;auto Now=UWorld::GetWorld();if(Now!=W){W=Now;Arena=std::wstring(FConfiguration::Playlist).find(L"ShowdownAlt")!=std::wstring::npos;}return Arena;}
     // How strongly bots should prioritise farming: 0 = normal BR, 1 = Arena low divisions,
     // 2 = Arena mid divisions, 3 = high divisions / tournaments. Reads explicit env overrides
-    // first, then the division/tournament window the backend queues in arena-session.json.
+    // first, then the current player's recent entry in arena-session.json. Refreshed every few
+    // seconds so a session file written just before the match is picked up mid-match.
     inline int ArenaFarmPriority(){
-        static UWorld* CachedWorld=nullptr;static int Cached=0;auto World=UWorld::GetWorld();
-        if(World==CachedWorld)return Cached;
-        CachedWorld=World;Cached=0;
+        static UWorld* CachedWorld=nullptr;static ULONGLONG NextCheck=0;static int Cached=0;
+        auto World=UWorld::GetWorld();const auto Now=GetTickCount64();
+        if(World!=CachedWorld){CachedWorld=World;NextCheck=0;Cached=0;}
+        if(Now<NextCheck)return Cached;
+        NextCheck=Now+5000;Cached=0;
         wchar_t WEnv[16]{};if(GetEnvironmentVariableW(L"TILTED_ARENA_TOURNAMENT",WEnv,16) && WEnv[0]==L'1'){Cached=3;return Cached;}
         if(!ArenaMatch())return Cached;
         Cached=1;
-        int Div=0;char V[16]{};if(GetEnvironmentVariableA("TILTED_ARENA_DIVISION",V,sizeof(V))){Div=atoi(V);}
-        else if(wchar_t Ready[32768]{};GetEnvironmentVariableW(L"TILTED_SERVER_READY_FILE",Ready,32768)){
-            std::wstring Path=Ready;auto Slash=Path.find_last_of(L"\\/");if(Slash!=std::wstring::npos){Path.resize(Slash+1);Path+=L"arena-session.json";
-                std::ifstream In(Path,std::ios::binary);std::string Text((std::istreambuf_iterator<char>(In)),{});
-                if(Text.find("Tournament")!=std::string::npos || Text.find("Cup")!=std::string::npos)Cached=3;
-                for(size_t Pos=Text.find("Division");Pos!=std::string::npos;Pos=Text.find("Division",Pos+8)){
-                    int D=atoi(Text.c_str()+Pos+8);if(D>Div)Div=D;}}
+        int Div=0;bool Tournament=false;char V[16]{};
+        if(GetEnvironmentVariableA("TILTED_ARENA_DIVISION",V,sizeof(V))){Div=atoi(V);}
+        else {
+            wchar_t Ready[32768]{};if(GetEnvironmentVariableW(L"TILTED_SERVER_READY_FILE",Ready,32768)){
+                std::wstring Dir=Ready;auto Slash=Dir.find_last_of(L"\\/");
+                if(Slash!=std::wstring::npos){
+                    Dir.resize(Slash+1);
+                    std::string PlayerName;
+                    {std::ifstream Cfg(Dir+L"../Config/config.ini",std::ios::binary);std::string Line;
+                     while(std::getline(Cfg,Line)){if(Line.rfind("displayName=",0)==0){PlayerName=Line.substr(12);while(!PlayerName.empty() && (PlayerName.back()=='\r'||PlayerName.back()==' '))PlayerName.pop_back();}}}
+                    std::ifstream In(Dir+L"arena-session.json",std::ios::binary);
+                    std::string Text((std::istreambuf_iterator<char>(In)),{});
+                    const long long NowMs=(long long)time(nullptr)*1000LL;
+                    auto ReadQuoted=[&](size_t From,const char* Key,std::string& Out2)->bool{
+                        const std::string Needle=std::string("\"")+Key+"\"";
+                        auto At=Text.find(Needle,From);if(At==std::string::npos)return false;
+                        auto Colon=Text.find(':',At+Needle.size());if(Colon==std::string::npos)return false;
+                        auto Q1=Text.find('"',Colon+1);if(Q1==std::string::npos)return false;
+                        auto Q2=Text.find('"',Q1+1);if(Q2==std::string::npos)return false;
+                        Out2=Text.substr(Q1+1,Q2-Q1-1);return true;
+                    };
+                    auto Recent=[&](long long At){return At>0 && At<=NowMs+60000LL && NowMs-At<=15*60*1000LL;};
+                    std::string BestWin;
+                    if(!PlayerName.empty()){
+                        auto NamePos=Text.find(std::string("\"")+PlayerName+"\"");
+                        if(NamePos!=std::string::npos){
+                            long long At=0;auto AtPos=Text.find("\"at\"",NamePos);
+                            if(AtPos!=std::string::npos){auto C=Text.find(':',AtPos+4);if(C!=std::string::npos)At=strtoll(Text.c_str()+C+1,nullptr,10);}
+                            std::string Win;if(Recent(At) && ReadQuoted(NamePos,"windowId",Win))BestWin=Win;
+                        }
+                    }
+                    if(BestWin.empty()){
+                        // Unknown player name: newest recent entry, never the max division across the file.
+                        long long BestAt=-1;
+                        for(size_t Pos=Text.find("\"windowId\"");Pos!=std::string::npos;Pos=Text.find("\"windowId\"",Pos+10)){
+                            std::string Win;if(!ReadQuoted(Pos,"windowId",Win))continue;
+                            long long At=0;
+                            auto AtPos=Text.find("\"at\"",Pos);
+                            if(AtPos!=std::string::npos){auto C=Text.find(':',AtPos+4);if(C!=std::string::npos)At=strtoll(Text.c_str()+C+1,nullptr,10);}
+                            if(!Recent(At))continue;
+                            if(At>BestAt){BestAt=At;BestWin=Win;}
+                        }
+                    }
+                    if(!BestWin.empty()){
+                        for(size_t P=BestWin.find("Division");P!=std::string::npos;P=BestWin.find("Division",P+8)){
+                            int D=atoi(BestWin.c_str()+P+8);if(D>Div)Div=D;
+                        }
+                        if(BestWin.find("Tournament")!=std::string::npos || BestWin.find("Cup")!=std::string::npos)Tournament=true;
+                    }
+                }
+            }
         }
-        if(Cached>=3)return Cached;
+        if(Tournament){Cached=3;return Cached;}
         if(Div>=8)Cached=3;else if(Div>=5)Cached=2;else if(Div>=1)Cached=1;
         return Cached;
     }
     // 24.30 (Chapter 4 Season 2): standard BR cap is still 999 per type; Arena/competitive is 500.
     // (The global 999 -> 500 reduction came in v24.40, after this build.)
     inline int BotMaterialCap(){return ArenaFarmPriority()>0?500:999;}
+    // One pickaxe hit on a map prop: same accounting everywhere (farm, blocking walls, ledge/roof swings).
+    inline void AddBotHarvestMaterial(Bot& B,ABuildingSMActor* Piece){
+        if(!Piece || Piece->bPlayerPlaced)return;
+        auto CN=std::string(Piece->Class->Name.ToString().c_str());int* Stack=&B.WoodBudget;
+        const int Type=Piece->HasResourceType()?int(Piece->ResourceType):-1;
+        if(Type==1)Stack=&B.StoneBudget;else if(Type==2)Stack=&B.MetalBudget;else if(Type==0)Stack=&B.WoodBudget;
+        else if(CN.find("Rock")!=std::string::npos || CN.find("Stone")!=std::string::npos || CN.find("Brick")!=std::string::npos)Stack=&B.StoneBudget;
+        else if(CN.find("Metal")!=std::string::npos || CN.find("Car")!=std::string::npos)Stack=&B.MetalBudget;
+        int Gain=B.Skill>=2?8:6;if(ArenaFarmPriority()>0)Gain=(Gain*14+5)/10;
+        *Stack=(std::min)(BotMaterialCap(),*Stack+Gain);
+    }
     inline bool AllowedBotRarity(const UFortItemDefinition* Item)
     {
         if(!Item)return false;
@@ -5827,7 +5885,12 @@ namespace SpectraBots
         // damage and circle 3+ still move it straight away (it keeps grabbing guns on the way, see the tick).
         const bool FarZone=FlatDistance(P,B.ZoneDestination)>12000 && (Kit.Complete(T) || B.LootClock>=T.MaxLootTime*.5f);
         S.ZoneUrgent=InStorm || (Rotating && (MatchCircle()>=3 || FarZone));
-        S.WantMaterials=Kit.Materials<SustainTuning(B).TargetMaterialCount;
+        {
+            const auto ST=SustainTuning(B);
+            S.WantMaterials=ST.PerTypeTargets()
+                ?(B.WoodBudget<ST.TargetWood || B.StoneBudget<ST.TargetStone || B.MetalBudget<ST.TargetMetal)
+                :(Kit.Materials<ST.TargetMaterialCount);
+        }
         B.PoiCheck-=DT;
         if(B.PoiCheck<=0){B.PoiCheck=2.f;B.PoiCleared=!PoiLootLeft(B,T,Kit);}
         S.PoiCleared=B.PoiCleared;
@@ -6320,8 +6383,7 @@ namespace SpectraBots
         W->ForceNetUpdate();B.Firing=true;B.BurstTime=.45f;
         ReplicateBotShot(B,Piece,Point,Normal,false,false,50.f,true);
         DamageBotBuilding(B,Piece,50.f,W,Point,Normal);
-        if(!Piece->bPlayerPlaced){int* Stack=&B.WoodBudget;const int Type=Piece->HasResourceType()?int(Piece->ResourceType):0;
-            if(Type==1)Stack=&B.StoneBudget;else if(Type==2)Stack=&B.MetalBudget;*Stack=(std::min)(999,*Stack+(B.Skill>=2?8:6));}
+        AddBotHarvestMaterial(B,Piece);
         const float After=Piece->bActorIsBeingDestroyed?0.f:Piece->GetHealth();
         if(After>=Before-.01f && !Piece->bDestroyed)return Stop("ledge: the floor will not break\n");
         return true;
@@ -9197,8 +9259,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         ReplicateBotShot(B,Piece,Point,Normal,false,false,50.f,true);
         DamageBotBuilding(B,Piece,50.f,W,Point,Normal);
         // Harvested materials, like any pickaxe hit on a map piece.
-        {int* Stack=&B.WoodBudget;const int Type=Piece->HasResourceType()?int(Piece->ResourceType):0;
-            if(Type==1)Stack=&B.StoneBudget;else if(Type==2)Stack=&B.MetalBudget;*Stack=(std::min)(999,*Stack+(B.Skill>=2?8:6));}
+        AddBotHarvestMaterial(B,Piece);
         const float After=Piece->bActorIsBeingDestroyed?0.f:Piece->GetHealth();
         if(After>=Before-.01f && !Piece->bDestroyed){B.LootTarget={};B.LandingChest={};return Stop("roof drop: roof will not break, looking for other loot\n");}
         if(After<=0 || Piece->bDestroyed){static ULONGLONG Next=0;if(GetTickCount64()>Next){Next=GetTickCount64()+1500;AppendBotLog("roof drop: broke through toward the chest\n");}}
@@ -9621,17 +9682,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         ReplicateBotShot(B,Wall,Point,Normal,false,false,50.f,true); // pickaxe impact sound on the wall/prop
         DamageBotBuilding(B,Wall,50.f,W,Point,Normal);
         // Farming: pickaxe hits on map structures give materials of that kind.
-        if(!Wall->bPlayerPlaced){auto CN=std::string(Wall->Class->Name.ToString().c_str());int* Stack=&B.WoodBudget;
-            // The prop's own resource type decides (same as a player's harvest); name only as a fallback.
-            const int Type=Wall->HasResourceType()?int(Wall->ResourceType):-1;
-            if(Type==1)Stack=&B.StoneBudget;else if(Type==2)Stack=&B.MetalBudget;else if(Type==0)Stack=&B.WoodBudget;
-            else if(CN.find("Rock")!=std::string::npos || CN.find("Stone")!=std::string::npos || CN.find("Brick")!=std::string::npos)Stack=&B.StoneBudget;
-            else if(CN.find("Metal")!=std::string::npos || CN.find("Car")!=std::string::npos)Stack=&B.MetalBudget;
-            // Bots start with 50 of each and build their stacks up over the match: 8/6 per hit plus
-            // UpdateMaterialIncome. Arena has the historical 40% harvest boost and 500-per-type cap;
-            // 24.30 standard BR still has the 999 cap (v24.40 lowered that to 500).
-            int Gain=B.Skill>=2?8:6;if(ArenaFarmPriority()>0)Gain=(Gain*14+5)/10;
-            *Stack=(std::min)(BotMaterialCap(),*Stack+Gain);}
+        AddBotHarvestMaterial(B,Wall);
         float After=Obstacle->bActorIsBeingDestroyed?0.f:Wall->GetHealth();
         // (per-swing "wall health" lines removed to keep full-match logs small)
         if(After>=Before){B.Unbreakable.emplace_back(Obstacle);FinishHarvest(B);return false;}
@@ -10339,7 +10390,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
             PickupActors.Free();
             // Prioritize a useful firearm before expendable supplies.
             if(SupplyTarget && !GunTarget && !CommittedChest)GunTarget=SupplyTarget;
-            if(GunTarget && Target!=GunTarget){if(B.LootTarget.Get())B.LootPrevTarget=B.LootTarget;Target=GunTarget;B.LootTarget=Target;B.LootAge=0;B.LootEntrance={};B.EntranceAligned=false;B.CrossingEntrance=false;AppendBotLog("loot priority: seeking closest world gun\n");}
+            if(GunTarget && Target!=GunTarget){if(B.LootTarget.Get())B.LootPrevTarget=B.LootTarget;Target=GunTarget;B.LootTarget=Target;B.LootAge=0;B.NoProgress=0;B.LootEntrance={};B.EntranceAligned=false;B.CrossingEntrance=false;AppendBotLog("loot priority: seeking closest world gun\n");}
             // A subset of armed squads contest landed supply drops before filling their inventory.
             if(!Target && B.HasGun && B.Inventory.size()<5 && !LocalOnly && B.State->TeamIndex%4==0) {
                 TArray<AActor*> Drops;CachedActors(ABuildingContainer::StaticClass(),Drops,P,9000.f);
@@ -10375,7 +10426,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
                 }
                 ChestActors.Free();
             }
-            if (Target && B.LootTarget.Get()!=Target) { if(B.LootTarget.Get())B.LootPrevTarget=B.LootTarget; B.LootTarget = Target; B.LootAge = 0; AppendBotLog(("loot: seeking " + Target->Name.ToString() + "\n").c_str()); }
+            if (Target && B.LootTarget.Get()!=Target) { if(B.LootTarget.Get())B.LootPrevTarget=B.LootTarget; B.LootTarget = Target; B.LootAge = 0; B.NoProgress=0; AppendBotLog(("loot: seeking " + Target->Name.ToString() + "\n").c_str()); }
         }
         }
         // Equipped bots leave an exhausted chest instead of waiting out its timer.
