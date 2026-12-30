@@ -175,21 +175,23 @@ uint64_t ClearAbility_;
 void AFortInventory::RemoveWeaponAbilities(AActor* Weapon__Uncasted)
 {
     auto Weapon = (AFortWeapon*)Weapon__Uncasted;
-    if (!Weapon || !Weapon->Instigator)
+    if (!Weapon)
         return;
-    auto Pawn = Weapon->Instigator->Cast<AFortPlayerPawnAthena>();
-    if (!Pawn)
-        return; // some weapon instigators are controllers, not pawns
-    auto ClearAbility = (void (*)(UAbilitySystemComponent*, FGameplayAbilitySpecHandle&))ClearAbility_;
-    auto PlayerController = (AFortPlayerControllerAthena*)Pawn->Controller;
-    if (!PlayerController || !PlayerController->IsA(AFortPlayerControllerAthena::StaticClass()))
-        return;
-    auto PlayerState = PlayerController->PlayerState;
-    if (!PlayerState)
-        return;
-    auto AbilitySystemComponent = PlayerState->AbilitySystemComponent;
 
-    if (AbilitySystemComponent)
+    AFortPlayerControllerAthena* PlayerController = nullptr;
+    if (Weapon->Instigator)
+    {
+        if (auto Direct = Weapon->Instigator->Cast<AFortPlayerControllerAthena>())
+            PlayerController = Direct;
+        else if (auto Pawn = Weapon->Instigator->Cast<AFortPlayerPawnAthena>())
+            PlayerController = Pawn->Controller ? Pawn->Controller->Cast<AFortPlayerControllerAthena>() : nullptr;
+    }
+
+    auto PlayerState = PlayerController ? PlayerController->PlayerState : nullptr;
+    auto AbilitySystemComponent = PlayerState ? PlayerState->AbilitySystemComponent : nullptr;
+    auto ClearAbility = (void (*)(UAbilitySystemComponent*, FGameplayAbilitySpecHandle&))ClearAbility_;
+
+    if (AbilitySystemComponent && ClearAbility)
     {
         if (Weapon->PrimaryAbilitySpecHandle.Handle != -1)
         {
@@ -211,38 +213,20 @@ void AFortInventory::RemoveWeaponAbilities(AActor* Weapon__Uncasted)
             ClearAbility(AbilitySystemComponent, Weapon->ImpactAbilitySpecHandle);
             Weapon->ImpactAbilitySpecHandle.Handle = -1;
         }
-    }
-    if (Weapon->EquippedAbilityHandles.Num())
-    {
-        for (int i = 0; i < Weapon->EquippedAbilityHandles.Num(); i++)
+        if (Weapon->EquippedAbilityHandles.Num())
         {
-            auto& Handle = Weapon->EquippedAbilityHandles.Get(i, FGameplayAbilitySpecHandle::Size());
-
-            if (IsBadReadPtr(&Handle)) // what
-                continue;
-
-            if (Handle.Handle != -1 && AbilitySystemComponent)
+            for (int i = 0; i < Weapon->EquippedAbilityHandles.Num(); i++)
             {
-                ClearAbility(AbilitySystemComponent, Handle);
+                auto& Handle = Weapon->EquippedAbilityHandles.Get(i, FGameplayAbilitySpecHandle::Size());
+
+                if (Handle.Handle != -1)
+                    ClearAbility(AbilitySystemComponent, Handle);
             }
         }
-        Weapon->EquippedAbilityHandles.ResetNum();
     }
+    if (Weapon->EquippedAbilityHandles.Num())
+        Weapon->EquippedAbilityHandles.ResetNum();
 
-    /*if (Weapon->WeaponData->EquippedAbilitySet)
-    {
-        bool bRemoved = false;
-        for (auto& [Key, Value] : *(TMap<FGuid, FFortAbilitySetHandle>*)& PlayerController->AppliedInGameModifierAbilitySetHandles)
-            if (Key == Weapon->ItemEntryGuid)
-            {
-                UFortKismetLibrary::UnequipFortAbilitySet(Value);
-                bRemoved = true;
-                break;
-            }
-
-        if (bRemoved)
-            PlayerController->ClientRemoveItemAbilitySet(Weapon->WeaponData->EquippedAbilitySet, Weapon->ItemEntryGuid);
-    }*/
     if (Weapon->EquippedAbilitySetHandles.Num())
     {
         for (int i = 0; i < Weapon->EquippedAbilitySetHandles.Num(); i++)
@@ -252,7 +236,7 @@ void AFortInventory::RemoveWeaponAbilities(AActor* Weapon__Uncasted)
             UFortKismetLibrary::UnequipFortAbilitySet(Handle);
         }
 
-        if (PlayerController->HasAppliedInGameModifierAbilitySetHandles())
+        if (PlayerController && PlayerController->HasAppliedInGameModifierAbilitySetHandles())
             PlayerController->AppliedInGameModifierAbilitySetHandles.Reset();
         Weapon->EquippedAbilitySetHandles.ResetNum();
     }
