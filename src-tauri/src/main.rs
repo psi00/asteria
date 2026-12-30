@@ -1006,6 +1006,9 @@ fn launch_session(
         ])
         .args(&eac)
         .args([
+            "-AUTH_TYPE=exchangecode",
+            "-AUTH_LOGIN=unused",
+            "-AUTH_PASSWORD=local",
             "-SyndicateDifficulty=medium",
             "-SyndicateBotsMin=99",
             "-SyndicateBotsMax=99",
