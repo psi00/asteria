@@ -185,6 +185,32 @@ namespace SpectraBots
         return Parts[0] && Parts[1];
     }
 
+    // 24.30 outfits keep their character parts inline on the AthenaCharacterItemDefinition
+    // (BaseCharacterParts) instead of through HeroDefinition->Specializations; hero types
+    // on that build have no Specializations at all.
+    inline bool ResolveOutfitParts(const UAthenaCharacterItemDefinition* Outfit,const UObject* (&Parts)[6],bool bLog=false)
+    {
+        for(auto& P:Parts)P=nullptr;
+        if(!Outfit)return false;
+        if(!Outfit->HasBaseCharacterParts()){if(bLog)AppendBotLog("outfit: cid has no BaseCharacterParts property\n");return false;}
+        auto& Arr=Outfit->BaseCharacterParts;
+        int Total=Arr.Num();if(Total<0 || Total>64)return false;
+        int Stride=FSoftObjectPtr::Stride(),PartCount=0;
+        for(int I=0;I<Total;++I){
+            auto& SoftPart=Arr.Get(I,Stride);
+            const UCustomCharacterPart* Part=(const UCustomCharacterPart*)SoftPart.Get();
+            if(!Part){
+                auto Path=SoftPart.GetPathString();
+                if(!Path.empty())Part=(const UCustomCharacterPart*)LoadBotAsset(Path.c_str(),UCustomCharacterPart::StaticClass());
+            }
+            if(!Part || !Part->HasCharacterPartType())continue;
+            uint8 Type=Part->CharacterPartType;
+            if(Type<6){Parts[Type]=Part;++PartCount;}
+        }
+        if(bLog){char Line[200];snprintf(Line,sizeof(Line),"outfit: cid resolve arr=%d parts=%d stride=%d\n",Total,PartCount,Stride);AppendBotLog(Line);}
+        return Parts[0] && Parts[1];
+    }
+
     inline void CommitBotDamageAttribute(AFortPlayerPawnAthena* Pawn,const char* Name,float Value);
     // Season families (BotSeason.h): every build runs the bots, listed or not. Seasons 6 and later share the
     // Season 5 behaviour, with loot, towns, storm and phases read from the running build.
@@ -1736,11 +1762,41 @@ namespace SpectraBots
         return GotResult && GotHit;
     }
 
+    inline double ShotDistance3D(const FVector& A,const FVector& B)
+    {
+        double DX=A.X-B.X,DY=A.Y-B.Y,DZ=A.Z-B.Z;
+        return sqrt(DX*DX+DY*DY+DZ*DZ);
+    }
+    // Segment-vs-capsule approximation for an opponent pawn. Used as a fallback when
+    // the engine object trace reports a hit without a usable FHitResult.Actor (24.30).
+    inline bool SegmentHitsBotCapsule(const FVector& Start,const FVector& End,AFortPlayerPawnAthena* Target,FVector& OutPoint,FVector& OutNormal)
+    {
+        if(!Target || Target->bActorIsBeingDestroyed)return false;
+        if(Target->GetHealth()<=0)return false;
+        auto C=Target->K2_GetActorLocation();
+        const double R=42.0, HH=98.0;
+        double DX=End.X-Start.X,DY=End.Y-Start.Y,DZ=End.Z-Start.Z;
+        double Len2=DX*DX+DY*DY+DZ*DZ;if(Len2<1e-6)return false;
+        double T=((C.X-Start.X)*DX+(C.Y-Start.Y)*DY+(C.Z-Start.Z)*DZ)/Len2;
+        if(T<0.0)T=0.0;if(T>1.0)T=1.0;
+        FVector P{};P.X=Start.X+DX*T;P.Y=Start.Y+DY*T;P.Z=Start.Z+DZ*T;
+        double HX=P.X-C.X,HY=P.Y-C.Y,HZ=P.Z-C.Z;
+        if(HX*HX+HY*HY>R*R)return false;
+        if(HZ<-HH || HZ>HH)return false;
+        OutPoint=P;
+        double NL=sqrt(HX*HX+HY*HY+HZ*HZ);
+        if(NL<1e-3){OutNormal=FVector{};OutNormal.Z=1.0;}
+        else {OutNormal.X=HX/NL;OutNormal.Y=HY/NL;OutNormal.Z=HZ/NL;}
+        return true;
+    }
+
     // Pawn-aware ballistic trace. ProbeGround uses TraceTypeQuery1 (Visibility), which pawn
     // capsules ignore on 24.30: bot shots passed straight through every player/bot (0 hits).
-    // Trace WorldStatic + WorldDynamic + Pawn object types, falling back to ProbeGround.
+    // Trace WorldStatic + WorldDynamic + Pawn object types, falling back to ProbeGround and
+    // a geometric capsule check when the trace cannot expose the hit actor on this build.
     inline bool ShootTrace(RoamingPawn* Pawn, FVector Start, FVector End, float Radius,
-        bool& Hit, FVector& Point, FVector& Normal, AActor** HitActor = nullptr)
+        bool& Hit, FVector& Point, FVector& Normal, AActor** HitActor = nullptr,
+        AFortPlayerPawnAthena* PreferredTarget = nullptr)
     {
         if (HitActor) *HitActor = nullptr;
         auto Library = UKismetSystemLibrary::GetDefaultObj();
@@ -1802,7 +1858,47 @@ namespace SpectraBots
             }
         }
         ObjectTypes.Free(); Ignore.Free();
-        return GotResult && GotHit;
+
+        // 24.30 fallback: if the object trace gave us the target's capsule hit (or
+        // lost the hit actor), resolve a pawn hit geometrically and use the visibility
+        // trace only as a world-occlusion test. This keeps bots from shooting through
+        // terrain/walls while restoring damage on 24.30.
+        if(PreferredTarget && !PreferredTarget->bActorIsBeingDestroyed){
+            FVector TP{},TN{};
+            if(SegmentHitsBotCapsule(Start,End,PreferredTarget,TP,TN)){
+                bool WorldHit=false;FVector WP{},WN{};AActor* WA=nullptr;
+                bool WorldTraced=ProbeGround(Pawn,Start,TP,Radius,WorldHit,WP,WN,&WA,(AActor*)PreferredTarget);
+                bool Blocked=WorldTraced && WorldHit && ShotDistance3D(Start,WP)<ShotDistance3D(Start,TP)-20.0;
+                if(!Blocked){
+                    Hit=true;Point=TP;Normal=TN;
+                    if(HitActor)*HitActor=(AActor*)PreferredTarget;
+                    return true;
+                }
+                Hit=true;Point=WP;Normal=WN;
+                if(HitActor)*HitActor=WA;
+                return true;
+            }
+        }
+        if(!Hit || (HitActor && *HitActor==nullptr)){
+            bool WH=false;FVector WP{},WN{};AActor* WA=nullptr;
+            if(ProbeGround(Pawn,Start,End,Radius,WH,WP,WN,&WA) && WH && WA){
+                Hit=true;Point=WP;Normal=WN;
+                if(HitActor)*HitActor=WA;
+            }
+        }
+        {
+            static int Diag=0;
+            if(Diag<8){
+                ++Diag;
+                auto AO=HitStruct->GetOffset("Actor"),PO=HitStruct->GetOffset("ImpactPoint");
+                char Line[280];
+                snprintf(Line,sizeof(Line),"combat: trace diag hit=%d actor=%p target=%p AO=%u PO=%u params=%d outElem=%d radius=%.1f\n",
+                    int(Hit),HitActor?(void*)*HitActor:nullptr,(void*)PreferredTarget,AO,PO,int(Params.Size),
+                    int(Params.NameOffsetMap.empty()?0:Params.NameOffsetMap[0].ElementSize),Radius);
+                AppendBotLog(Line);
+            }
+        }
+        return (GotResult && GotHit) || Hit;
     }
 
     inline bool WalkableAhead(RoamingPawn* Pawn, FVector Location, FVector Direction, float LookAhead = 280.f, bool Extend = true)
@@ -2057,6 +2153,22 @@ namespace SpectraBots
                     std::ifstream In(std::filesystem::path(Ready).parent_path()/L"cosmetics"/(L"shop-outfits-season-"+std::to_wstring(Season)+L".txt"));std::string Line;
                     while(std::getline(In,Line)){if(!Line.empty()&&Line.back()=='\r')Line.pop_back();
                         if(Line.size()>4 && Line.size()<96 && Line.rfind("CID_",0)==0 && Line.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")==std::string::npos)ShopOutfits.push_back(std::wstring(Line.begin(),Line.end()));}
+                    if(ShopOutfits.empty()){
+                        // Fallback: the backend's athena profile lists every outfit this build ships.
+                        std::ifstream Profile(std::filesystem::path(Ready).parent_path().parent_path()/L"profiles"/L"athena.json",std::ios::binary);
+                        if(Profile){
+                            std::string Data((std::istreambuf_iterator<char>(Profile)),{});
+                            for(size_t Pos=0;(Pos=Data.find("CID_",Pos))!=std::string::npos;){
+                                size_t End=Pos+4;while(End<Data.size() && (std::isalnum((unsigned char)Data[End])||Data[End]=='_'))++End;
+                                if(End>Pos+4 && End-Pos<96){
+                                    std::wstring Id(Data.begin()+Pos,Data.begin()+End);
+                                    if(std::find(ShopOutfits.begin(),ShopOutfits.end(),Id)==ShopOutfits.end() && !SyndicateJunkCosmetic(Id))ShopOutfits.push_back(Id);
+                                }
+                                Pos=End;
+                            }
+                            char ProfLog[96];snprintf(ProfLog,sizeof(ProfLog),"outfit: %d profile outfits listed for season %d\n",int(ShopOutfits.size()),Season);AppendBotLog(ProfLog);
+                        }
+                    }
                     char Log[96];snprintf(Log,sizeof(Log),"outfit: %d shop outfits listed for season %d\n",int(ShopOutfits.size()),Season);AppendBotLog(Log);
                 }}
             // When the list exists bots wear only these (so no battle pass skins); a random slice
@@ -2081,7 +2193,7 @@ namespace SpectraBots
                 std::shuffle(Picks.begin(),Picks.end(),OutfitRandom);
                 if(Picks.size()>80)Picks.resize(80);
                 Choices=Picks;
-            }else{
+            }else if(Choices.empty()){
                 std::vector<std::wstring> HeroNames;
                 for(auto& [Path,N]:SyndicateRegistryAthenaHeroes()){
                     if(SyndicateJunkCosmetic(N))continue;
@@ -2126,10 +2238,15 @@ namespace SpectraBots
             }
             if (!Outfit) Outfit = (UAthenaCharacterItemDefinition*)LoadBotAsset(Path.c_str(), UAthenaCharacterItemDefinition::StaticClass());
             if (!Outfit) { if(ModernWhy++<4)AppendBotLog(("outfit: " + std::string(Name.begin(),Name.end()) + " not found\n").c_str()); continue; }
-            auto Hero = Outfit ? Outfit->HeroDefinition : nullptr;
-            if (!Hero) { if(ModernWhy++<4)AppendBotLog(("outfit: " + std::string(Name.begin(),Name.end()) + " has no hero\n").c_str()); continue; }
+            auto Hero = Outfit->HasHeroDefinition() ? Outfit->HeroDefinition : nullptr;
             const UObject* Parts[6]{};
-            if(!ResolveHeroParts(Hero,Parts,ModernWhy<2)){if(ModernWhy++<4)AppendBotLog(("outfit: " + std::string(Name.begin(),Name.end()) + " parts did not load\n").c_str());continue;}
+            bool GotParts = ResolveOutfitParts(Outfit,Parts,ModernWhy<2);
+            if(!GotParts && Hero)GotParts=ResolveHeroParts(Hero,Parts,ModernWhy<2);
+            if(!GotParts){
+                if(Hero && !Hero->HasSpecializations()){if(ModernWhy++<4)AppendBotLog(("outfit: " + std::string(Name.begin(),Name.end()) + " has no inline parts and hero has no specializations\n").c_str());}
+                else if(ModernWhy++<4)AppendBotLog(("outfit: " + std::string(Name.begin(),Name.end()) + " parts did not load\n").c_str());
+                continue;
+            }
             if(Season5Like() && !Default){
                 static const wchar_t* Backpacks[]={L"BID_071_VikingFemale",L"BID_072_VikingMale",L"BID_073_DarkViking",L"BID_074_LifeguardFemale",L"BID_075_TacticalBadass",L"BID_076_Shark",L"BID_077_WeGame",L"BID_078_StreetRacerCobraFemale",L"BID_079_Penguin",L"BID_080_StreetRacerCobraMale",L"BID_081_ScubaMale",L"BID_082_ScubaFemale",L"BID_083_LifeguardMale",L"BID_084_Birthday2018",L"BID_085_ModernMilitary"};
                 auto Id=Backpacks[rand()%std::size(Backpacks)];auto Path=std::wstring(L"/Game/Athena/Items/Cosmetics/Backpacks/")+Id+L"."+Id;
@@ -9187,7 +9304,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
                 else {To.X+=float(-LY/LL*Side*Off);To.Y+=float(LX/LL*Side*Off);To.Z+=(float(rand()%201)-100.f)/100.f*50.f;}
             }
             bool Hit=false; FVector Point{}, Normal{}; AActor* HitActor=nullptr;
-            if (!ShootTrace(B.Pawn, From, To, 2.f, Hit, Point, Normal, &HitActor)) return true;
+            if (!ShootTrace(B.Pawn, From, To, 2.f, Hit, Point, Normal, &HitActor, Enemy)) return true;
             float Damage=HitActor==Enemy?ShotDamage(Stats,float(Distance)):0.f;
             std::unordered_map<ABuildingSMActor*,float> BuildingDamage;
             auto AddBuildingHit=[&](AActor* Actor,float Range) {
@@ -9203,7 +9320,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
                 double Cone=(std::max)(18.0,Distance*.05)*(B.Skill>=3?.85:B.Skill==2?1.:1.4);
                 End.X+=(float(rand()%201)-100)/100*Cone;End.Y+=(float(rand()%201)-100)/100*Cone;End.Z+=(float(rand()%201)-100)/100*Cone;
                 bool PelletHit=false;FVector HP{},HN{};AActor* HA=nullptr;
-                if(ShootTrace(B.Pawn,From,End,2,PelletHit,HP,HN,&HA) && PelletHit) {
+                if(ShootTrace(B.Pawn,From,End,2,PelletHit,HP,HN,&HA,Enemy) && PelletHit) {
                     AddBuildingHit(HA,float(FlatDistance(From,HP)));
                     if(HA==Enemy){Damage+=ShotDamage(Stats,float(Distance));Hit=true;HitActor=Enemy;Point=HP;Normal=HN;}
                 }
@@ -9341,7 +9458,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         // The swing lands on whatever is in front: the opponent, or a wall/build in the way.
         auto From=Location;From.Z+=50;auto To=At;To.Z+=35;
         bool Hit=false;FVector Point{},Normal{};AActor* HitActor=nullptr;
-        if(!ShootTrace(B.Pawn,From,To,2.f,Hit,Point,Normal,&HitActor))return 2;
+        if(!ShootTrace(B.Pawn,From,To,2.f,Hit,Point,Normal,&HitActor,Foe))return 2;
         if(!Hit || HitActor==Foe){
             float Damage=20.f; // OG pickaxe damage against players
             bool BotTarget=false;for(auto& Other:Bots)if(!Other.Eliminated && Other.PawnRef.Get()==Foe){BotTarget=true;break;}

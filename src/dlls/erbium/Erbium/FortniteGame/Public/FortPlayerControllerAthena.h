@@ -54,6 +54,9 @@ public:
     UCLASS_COMMON_MEMBERS(UAthenaCharacterItemDefinition);
 
     DEFINE_PROP(HeroDefinition, UFortHeroType*);
+    // 24.30: outfits carry their parts inline instead of via HeroDefinition ->
+    // Specializations (the hero types have no Specializations on this build).
+    DEFINE_PROP(BaseCharacterParts, TArray<TSoftObjectPtr<UCustomCharacterPart>>);
 };
 
 struct FPartVariantDef
@@ -110,6 +113,7 @@ public:
     DEFINE_STRUCT_NEWOBJ_PROP(KillerPawn, AFortPlayerPawnAthena);
     DEFINE_STRUCT_PROP(Tags, FGameplayTagContainer);
     DEFINE_STRUCT_NEWOBJ_PROP(DamageCauser, AActor);
+
 };
 
 class UAthenaDanceItemDefinition : public UObject
