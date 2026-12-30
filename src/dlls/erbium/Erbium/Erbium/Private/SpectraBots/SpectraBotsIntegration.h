@@ -7347,20 +7347,30 @@ namespace SpectraBots
             auto Params=Fn->GetParamsNamed();
             std::vector<uint8> Data(Params.Size,0);
             bool Wrote=false;
+            int ObjectParams=0;
+            const SDK::UFunction::ParamNamed* OnlyObject=nullptr;
+            std::string Names;
             for(auto& P:Params.NameOffsetMap){
-                if((P.PropertyFlags&0x400) || P.Offset+P.ElementSize>Data.size() || P.ElementSize!=sizeof(void*))continue;
+                if(!Names.empty())Names+=",";
+                Names+=P.Name;Names+=":";Names+=std::to_string(P.ElementSize);
+                if(P.Name=="ReturnValue" || (P.PropertyFlags&0x400) || P.Offset+P.ElementSize>Data.size() || P.ElementSize!=sizeof(void*))continue;
+                ++ObjectParams;OnlyObject=&P;
                 if(P.Name=="PlayerStateMessage"){memcpy(Data.data()+P.Offset,&Victim,sizeof(void*));Wrote=true;}
                 else if(P.Name=="EliminationFeedDevice"){void* None=nullptr;memcpy(Data.data()+P.Offset,&None,sizeof(void*));}
             }
             if(!Wrote){
-                // Fallback if a build renames parameters: use the last object parameter.
-                const SDK::UFunction::ParamNamed* Last=nullptr;
-                for(auto& P:Params.NameOffsetMap)if(!(P.PropertyFlags&0x400) && P.ElementSize==sizeof(void*) && P.Offset+sizeof(void*)<=Data.size())Last=&P;
-                if(Last){memcpy(Data.data()+Last->Offset,&Victim,sizeof(void*));Wrote=true;}
+                // Fallback only for an unambiguous single non-device object parameter.
+                if(ObjectParams==1 && OnlyObject && OnlyObject->Name!="EliminationFeedDevice"){
+                    memcpy(Data.data()+OnlyObject->Offset,&Victim,sizeof(void*));Wrote=true;
+                }
             }
-            if(!Wrote)continue;
+            if(!Wrote){
+                static int Mismatch=0;
+                if(Mismatch++<4){char L[320];snprintf(L,sizeof(L),"killfeed: unexpected feed params comp=%s size=%u names=%s\n",Comp->Class?Comp->Class->Name.ToString().c_str():"?",unsigned(Params.Size),Names.c_str());AppendBotLog(L);}
+                continue;
+            }
             static int Logged=0;
-            if(Logged<4){++Logged;char L[240];snprintf(L,sizeof(L),"killfeed: queue feed victim=%p killer=%p comp=%s params=%u size=%u\n",(void*)Victim,(void*)Killer,Comp->Class?Comp->Class->Name.ToString().c_str():"?",unsigned(Params.NameOffsetMap.size()),unsigned(Params.Size));AppendBotLog(L);}
+            if(Logged<4){++Logged;char L[360];snprintf(L,sizeof(L),"killfeed: queue feed victim=%p killer=%p comp=%s size=%u params=%s\n",(void*)Victim,(void*)Killer,Comp->Class?Comp->Class->Name.ToString().c_str():"?",unsigned(Params.Size),Names.c_str());AppendBotLog(L);}
             Comp->ProcessEvent(Fn,Data.data());
             PC->ForceNetUpdate();
         }
