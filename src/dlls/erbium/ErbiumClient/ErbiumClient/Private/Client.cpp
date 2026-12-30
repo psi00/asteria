@@ -43,22 +43,43 @@ void ClientThread()
     bool bPressed = false;
     while (true)
     {
-        if (UWorld::GetWorld() && UWorld::GetWorld()->OwningGameInstance)
+        bool bEngineGone = false;
+        __try
         {
-            auto& LocalPlayers = UWorld::GetWorld()->OwningGameInstance->LocalPlayers;
-
-            if (LocalPlayers.Num() > 0)
+            auto World = UWorld::GetWorld();
+            if (World && !IsBadReadPtr(World, 0x40))
             {
-                auto PlayerController = (AFortPlayerControllerAthena*)LocalPlayers[0]->PlayerController;
-
-                if (PlayerController && !PlayerController->CheatManager)
+                auto GameInstance = World->OwningGameInstance;
+                if (GameInstance && !IsBadReadPtr(GameInstance, 0x40))
                 {
-                    PlayerController->CheatManager = (UFortCheatManager*)UGameplayStatics::SpawnObject(PlayerController->CheatClass.Get(), PlayerController);
-                    PlayerController->CheatManager->ObjectFlags &= ~0x1000000;
-                    TUObjectArray::GetItemByIndex(PlayerController->CheatManager->Index)->Flags &= ~0x4000000;
+                    auto& LocalPlayers = GameInstance->LocalPlayers;
+
+                    if (LocalPlayers.Num() > 0 && LocalPlayers[0] && !IsBadReadPtr(LocalPlayers[0], 0x40))
+                    {
+                        auto PlayerController = (AFortPlayerControllerAthena*)LocalPlayers[0]->PlayerController;
+                        if (PlayerController && !IsBadReadPtr(PlayerController, 0x40) && !PlayerController->CheatManager)
+                        {
+                            auto CheatClass = PlayerController->CheatClass.Get();
+                            if (CheatClass)
+                            {
+                                PlayerController->CheatManager = (UFortCheatManager*)UGameplayStatics::SpawnObject(CheatClass, PlayerController);
+                                if (PlayerController->CheatManager)
+                                {
+                                    PlayerController->CheatManager->ObjectFlags &= ~0x1000000;
+                                    TUObjectArray::GetItemByIndex(PlayerController->CheatManager->Index)->Flags &= ~0x4000000;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            bEngineGone = true;
+        }
+        if (bEngineGone)
+            break;
 
         if (!bPressed && GetAsyncKeyState(VK_F3))
         {

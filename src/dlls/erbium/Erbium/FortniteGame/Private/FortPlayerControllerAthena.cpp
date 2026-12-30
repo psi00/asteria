@@ -955,6 +955,10 @@ void AFortPlayerControllerAthena::ServerPlayEmoteItem_(UObject* Context, FFrame&
 
     if (!PlayerController || !PlayerController->MyFortPawn || !Asset)
         return;
+    if (!PlayerController->PlayerState || !PlayerController->Pawn)
+        return;
+    if (PlayerController->MyFortPawn->bActorIsBeingDestroyed)
+        return;
 
     auto AbilitySystemComponent = ((AFortPlayerStateAthena*)PlayerController->PlayerState)->AbilitySystemComponent;
 
@@ -1085,6 +1089,32 @@ uint64 RemoveFromAlivePlayers_ = 0;
 extern bool HandleSyndicateBotDeathReport(AFortPlayerControllerAthena*, FFortPlayerDeathReport&);
 extern bool IsSyndicateFinalElimination(AFortPlayerPawnAthena*);
 extern bool RemoveSyndicateHumanFromBotMatch(AFortPlayerControllerAthena*);
+// The 24.30 native ClientOnPawnDied can be entered with a misaligned stack (the
+// engine's RPC thunk). Our hook saves XMM registers with movaps at rsp-0x48, which
+// faults with #GP when RSP is not 8 mod 16 at entry. Route the detour through a
+// tiny thunk that aligns the stack before calling the C++ hook.
+static void* MakeStackAlignedDetour(void* Target)
+{
+    auto Stub = (uint8_t*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!Stub)
+        return nullptr;
+    size_t P = 0;
+    auto Put = [&](uint8_t B) { Stub[P++] = B; };
+    // push rbp; mov rbp,rsp; and rsp,-16; sub rsp,0x20
+    Put(0x55); Put(0x48); Put(0x89); Put(0xE5);
+    Put(0x48); Put(0x83); Put(0xE4); Put(0xF0);
+    Put(0x48); Put(0x83); Put(0xEC); Put(0x20);
+    // mov rax, imm64; call rax
+    Put(0x48); Put(0xB8);
+    uint64_t Addr = (uint64_t)Target;
+    memcpy(Stub + P, &Addr, sizeof(Addr)); P += sizeof(Addr);
+    Put(0xFF); Put(0xD0);
+    // mov rsp,rbp; pop rbp; ret
+    Put(0x48); Put(0x89); Put(0xEC); Put(0x5D); Put(0xC3);
+    FlushInstructionCache(GetCurrentProcess(), Stub, P);
+    return Stub;
+}
+
 void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* PlayerController, FFortPlayerDeathReport& DeathReport)
 {
     if (HandleSyndicateBotDeathReport(PlayerController, DeathReport))
@@ -3634,7 +3664,10 @@ void AFortPlayerControllerAthena::PostLoadHook()
         FindFunctionCall(L"ClientOnPawnDied", VersionInfo.EngineVersion == 4.16
                                                   ? std::vector<uint8_t>{ 0x48, 0x89, 0x54 }
                                                   : (VersionInfo.FortniteVersion >= 24 && VersionInfo.FortniteVersion < 25 ? std::vector<uint8_t>{ 0x48, 0x8B, 0xC4 } : std::vector<uint8_t>{ 0x48, 0x89, 0x5C }));
-    Hooking::Hook(ClientOnPawnDiedAddr, ClientOnPawnDied, ClientOnPawnDiedOG);
+    void* ClientOnPawnDiedDetour = MakeStackAlignedDetour((void*)&AFortPlayerControllerAthena::ClientOnPawnDied);
+    if (!ClientOnPawnDiedDetour)
+        ClientOnPawnDiedDetour = (void*)&AFortPlayerControllerAthena::ClientOnPawnDied;
+    Hooking::Hook(ClientOnPawnDiedAddr, ClientOnPawnDiedDetour, ClientOnPawnDiedOG);
 
     if (VersionInfo.FortniteVersion >= 16)
         Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerClientIsReadyToRespawn"), ServerClientIsReadyToRespawn);
