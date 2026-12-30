@@ -4041,7 +4041,7 @@ namespace SpectraBots
                 B.FiftyPreviousBusDistance=Distance;if(Wait)return;
             }
             else if(FiftyTeamMode()){auto Distance=float(FlatDistance(Bus,B.LandSpot));bool Wait=FiftyWaitForApproach(Distance,B.FiftyPreviousBusDistance,Close-Now);B.FiftyPreviousBusDistance=Distance;if(Wait)return;}
-            else if(!Human){
+            else if(!Human && !NoBus){
                 // Standard BR: jump ~800-900m (80,000-90,000 uu) before the landing POI on the
                 // approach, like a player. Waiting until the bus is almost above it (the old
                 // 18,000 threshold) left bots gliding backwards or dropping on top of people.
