@@ -384,6 +384,28 @@ fn kill_named(state: &AppState, name: &str) {
     }
 }
 
+fn kill_child_pid(state: &AppState, name: &str, pid: u32) {
+    let mut killed = 0;
+    {
+        let mut guard = state.children.lock().unwrap();
+        let old = std::mem::take(&mut *guard);
+        let mut kept = Vec::new();
+        for (n, mut child) in old {
+            if n == name && child.id() == pid {
+                let _ = child.kill();
+                let _ = child.wait();
+                killed += 1;
+            } else {
+                kept.push((n, child));
+            }
+        }
+        *guard = kept;
+    }
+    if killed > 0 {
+        log_line(state, format!("stopped {name} (pid {pid})"));
+    }
+}
+
 fn stop_all_children(state: &AppState) {
     let old = {
         let mut guard = state.children.lock().unwrap();
@@ -993,6 +1015,202 @@ fn mute_host_audio(app: AppHandle, pid: u32) {
 #[cfg(not(windows))]
 fn mute_host_audio(_app: AppHandle, _pid: u32) {}
 
+fn epic_common_args() -> [String; 4] {
+    [
+        "-epicapp=Fortnite".to_string(),
+        "-epicenv=Prod".into(),
+        "-epiclocale=en-us".into(),
+        "-epicportal".into(),
+    ]
+}
+
+fn eac_args() -> [String; 4] {
+    [
+        "-nobe".to_string(),
+        "-fromfl=eac".into(),
+        format!("-fltoken={FLTOKEN}"),
+        format!("-caldera={CALDERA}"),
+    ]
+}
+
+fn read_restart_request(path: &Path) -> Option<(u32, String)> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut parts = text.split_whitespace();
+    let pid = parts.next()?.parse::<u32>().ok()?;
+    let reason = parts.next().unwrap_or("unknown").to_string();
+    Some((pid, reason))
+}
+
+/// Start (or restart) the headless Erbium host and attach its startup pipeline.
+/// Returns the new host pid.
+#[allow(clippy::too_many_arguments)]
+fn start_host(
+    app: &AppHandle,
+    state: &AppState,
+    cfg: &Config,
+    game_exe: &Path,
+    dlls: &Path,
+    log_dir: &Path,
+    server_dir: &Path,
+    users_dir: &Path,
+    sequence: u32,
+) -> Result<u32, String> {
+    let _ = fs::remove_file(server_dir.join("ready.pid"));
+    let _ = fs::remove_file(server_dir.join("restart.request"));
+    let _ = fs::remove_file(server_dir.join("restart.request.tmp"));
+    let _ = fs::remove_file(server_dir.join("occupancy.json"));
+
+    let run_id = random_hex(32);
+    let host_log = log_dir.join(if sequence <= 1 {
+        "host.log".to_string()
+    } else {
+        format!("host-{sequence}.log")
+    });
+    let host_stdout = log_dir.join(if sequence <= 1 {
+        "host-stdout.log".to_string()
+    } else {
+        format!("host-stdout-{sequence}.log")
+    });
+    let mut host = Command::new(game_exe);
+    host.args(epic_common_args())
+        .args([
+            "-nullrhi",
+            "-nosound",
+            "-nosplash",
+            "-NoMovie",
+            "-FORCELOGFLUSH",
+            "-nothreadtimeout",
+            "-NoHangDetection",
+            "-ini:Engine:[Core.System]:HangDuration=0",
+            "-LogCmds=LogAbilitySystem off, LogGameStats off, LogFortCustomization off, LogSkeletalMesh off, LogLevelActorContainer off",
+        ])
+        .args(eac_args())
+        .args([
+            "-AUTH_TYPE=exchangecode",
+            "-AUTH_LOGIN=unused",
+            "-AUTH_PASSWORD=local",
+            "-SyndicateDifficulty=medium",
+            "-SyndicateBotsMin=99",
+            "-SyndicateBotsMax=99",
+        ])
+        .arg(format!("-abslog={}", host_log.display()))
+        .arg(format!("-AsteriaHostRun={run_id}"))
+        .arg(format!("-SyndicateServerRun={run_id}"))
+        .arg(format!("-UserDir={}", users_dir.display()))
+        .env("TILTED_PLAYLIST", "solo")
+        .env("TILTED_BOT_COUNT", "99")
+        .env("TILTED_BOT_SKILL", "medium")
+        .env("TILTED_SERVER_READY_FILE", server_dir.join("ready.pid"))
+        .env("TILTED_SERVER_LOG", server_dir.join("stdout.log"))
+        .env("TILTED_TICK_RATE", "30")
+        .env("TILTED_SERVER_PORT", cfg.game_port.to_string())
+        .env("SYNDICATE_SERVER_RUNTIME", &cfg.runtime_dir)
+        .env("SYNDICATE_LOCKER_DIR", server_dir.join("locker"));
+    let host_started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let host_pid = spawn_child(state, app, "host", &mut host, true, Some(&host_stdout))?;
+    inject::hide_windows_thread(host_pid, false);
+    log_line(state, "host: loading cobalt.dll");
+    if let Err(e) = inject::inject_suspended(
+        host_pid,
+        &dlls.join("cobalt.dll"),
+        Duration::from_secs(30),
+        &|m| log_line(app.state::<AppState>().inner(), format!("host: {m}")),
+    ) {
+        kill_child_pid(state, "host", host_pid);
+        return Err(format!("host cobalt.dll: {e}"));
+    }
+    if !inject::resume_process(host_pid) {
+        kill_child_pid(state, "host", host_pid);
+        return Err("host resume failed".into());
+    }
+    let mute_app = app.clone();
+    thread::spawn(move || mute_host_audio(mute_app, host_pid));
+
+    let host_app = app.clone();
+    let host_dlls = dlls.to_path_buf();
+    let host_cfg = cfg.clone();
+    let host_log_clone = host_log.clone();
+    let host_marker = format!("-AsteriaHostRun={run_id}");
+    let host_log_dir = log_dir.to_path_buf();
+    thread::spawn(move || {
+        host_pipeline(
+            host_app,
+            host_pid,
+            host_started,
+            host_log_clone,
+            host_marker,
+            host_dlls,
+            host_cfg,
+            host_log_dir,
+        );
+    });
+    Ok(host_pid)
+}
+
+fn host_restart_watcher(
+    app: AppHandle,
+    cfg: Config,
+    game_exe: PathBuf,
+    dlls: PathBuf,
+    log_dir: PathBuf,
+    initial_pid: u32,
+) {
+    let state = app.state::<AppState>();
+    let server_dir = PathBuf::from(&cfg.runtime_dir).join("Server");
+    let users_dir = PathBuf::from(&cfg.runtime_dir).join("UserData");
+    let request_path = server_dir.join("restart.request");
+    let mut current_pid = initial_pid;
+    let mut sequence = 1u32;
+    loop {
+        thread::sleep(Duration::from_millis(500));
+        if !child_running(&state, "game")
+            || !child_running(&state, "backend")
+            || !inject::process_alive(current_pid)
+        {
+            break;
+        }
+        let Some((pid, reason)) = read_restart_request(&request_path) else {
+            continue;
+        };
+        if pid != current_pid {
+            if !inject::process_alive(pid) {
+                let _ = fs::remove_file(&request_path);
+            }
+            continue;
+        }
+        let _ = fs::remove_file(&request_path);
+        log_line(&state, format!("host: restart requested after {reason}; recycling host"));
+        kill_child_pid(&state, "host", current_pid);
+        if !child_running(&state, "game") || !child_running(&state, "backend") {
+            break;
+        }
+        sequence += 1;
+        match start_host(
+            &app,
+            &state,
+            &cfg,
+            &game_exe,
+            &dlls,
+            &log_dir,
+            &server_dir,
+            &users_dir,
+            sequence,
+        ) {
+            Ok(new_pid) => {
+                current_pid = new_pid;
+                log_line(&state, format!("host: recycled (pid {new_pid})"));
+            }
+            Err(e) => {
+                log_line(&state, format!("host: recycle failed: {e}"));
+                break;
+            }
+        }
+    }
+}
+
 fn launch_session(
     app: &AppHandle,
     state: &AppState,
@@ -1007,7 +1225,6 @@ fn launch_session(
     );
     let log_dir = logs_dir().join(&stamp);
     fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
-    let host_log = log_dir.join("host.log");
     let client_log = log_dir.join("client.log");
     let server_dir = PathBuf::from(&cfg.runtime_dir).join("Server");
     let users_dir = PathBuf::from(&cfg.runtime_dir).join("UserData");
@@ -1015,18 +1232,8 @@ fn launch_session(
     let _ = fs::create_dir_all(&users_dir);
     let _ = fs::remove_file(server_dir.join("ready.pid"));
 
-    let common = [
-        "-epicapp=Fortnite".to_string(),
-        "-epicenv=Prod".into(),
-        "-epiclocale=en-us".into(),
-        "-epicportal".into(),
-    ];
-    let eac = [
-        "-nobe".to_string(),
-        "-fromfl=eac".into(),
-        format!("-fltoken={FLTOKEN}"),
-        format!("-caldera={CALDERA}"),
-    ];
+    let common = epic_common_args();
+    let eac = eac_args();
 
     // Stub Epic launcher/EAC companion processes, kept suspended (frozen) like the
     // reference launcher does so the client does not exit its AppES check.
@@ -1056,87 +1263,37 @@ fn launch_session(
     }
 
     // Headless Erbium host.
-    let run_id = random_hex(32);
-    let mut host = Command::new(game_exe);
-    host.args(&common)
-        .args([
-            "-nullrhi",
-            "-nosound",
-            "-nosplash",
-            "-NoMovie",
-            "-FORCELOGFLUSH",
-            "-nothreadtimeout",
-            "-NoHangDetection",
-            "-ini:Engine:[Core.System]:HangDuration=0",
-            "-LogCmds=LogAbilitySystem off, LogGameStats off, LogFortCustomization off, LogSkeletalMesh off, LogLevelActorContainer off",
-        ])
-        .args(&eac)
-        .args([
-            "-AUTH_TYPE=exchangecode",
-            "-AUTH_LOGIN=unused",
-            "-AUTH_PASSWORD=local",
-            "-SyndicateDifficulty=medium",
-            "-SyndicateBotsMin=99",
-            "-SyndicateBotsMax=99",
-        ])
-        .arg(format!("-abslog={}", host_log.display()))
-        .arg(format!("-AsteriaHostRun={run_id}"))
-        .arg(format!("-SyndicateServerRun={run_id}"))
-        .arg(format!("-UserDir={}", users_dir.display()))
-        .env("TILTED_PLAYLIST", "solo")
-        .env("TILTED_BOT_COUNT", "99")
-        .env("TILTED_BOT_SKILL", "medium")
-        .env("TILTED_SERVER_READY_FILE", server_dir.join("ready.pid"))
-        .env("TILTED_SERVER_LOG", server_dir.join("stdout.log"))
-        .env("TILTED_TICK_RATE", "30")
-        .env("TILTED_SERVER_PORT", cfg.game_port.to_string())
-        .env("SYNDICATE_SERVER_RUNTIME", &cfg.runtime_dir)
-        .env("SYNDICATE_LOCKER_DIR", server_dir.join("locker"));
-    let host_started = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let host_pid = spawn_child(
-        state,
+    let _ = fs::remove_file(server_dir.join("restart.request"));
+    let host_pid = match start_host(
         app,
-        "host",
-        &mut host,
-        true,
-        Some(&log_dir.join("host-stdout.log")),
-    )?;
-    inject::hide_windows_thread(host_pid, false);
-    log_line(state, "host: loading cobalt.dll");
-    if let Err(e) = inject::inject_suspended(
-        host_pid,
-        &dlls.join("cobalt.dll"),
-        Duration::from_secs(30),
-        &|m| log_line(app.state::<AppState>().inner(), format!("host: {m}")),
+        state,
+        cfg,
+        game_exe,
+        dlls,
+        &log_dir,
+        &server_dir,
+        &users_dir,
+        1,
     ) {
-        stop_all_children(state);
-        return Err(format!("host cobalt.dll: {e}"));
-    }
-    if !inject::resume_process(host_pid) {
-        stop_all_children(state);
-        return Err("host resume failed".into());
-    }
-    let mute_app = app.clone();
-    thread::spawn(move || mute_host_audio(mute_app, host_pid));
-    let host_app = app.clone();
-    let host_dlls = dlls.to_path_buf();
-    let host_cfg = cfg.clone();
-    let host_log_clone = host_log.clone();
-    let host_marker = format!("-AsteriaHostRun={run_id}");
-    let host_log_dir = log_dir.clone();
+        Ok(pid) => pid,
+        Err(e) => {
+            stop_all_children(state);
+            return Err(e);
+        }
+    };
+    let watcher_app = app.clone();
+    let watcher_cfg = cfg.clone();
+    let watcher_exe = game_exe.to_path_buf();
+    let watcher_dlls = dlls.to_path_buf();
+    let watcher_log_dir = log_dir.clone();
     thread::spawn(move || {
-        host_pipeline(
-            host_app,
+        host_restart_watcher(
+            watcher_app,
+            watcher_cfg,
+            watcher_exe,
+            watcher_dlls,
+            watcher_log_dir,
             host_pid,
-            host_started,
-            host_log_clone,
-            host_marker,
-            host_dlls,
-            host_cfg,
-            host_log_dir,
         );
     });
 
@@ -1225,7 +1382,7 @@ fn host_pipeline(
     while start.elapsed() < Duration::from_secs(300) {
         if !inject::process_alive(host_pid) {
             log_line(&state, "host: exited before frontend loaded");
-            kill_named(&state, "host");
+            kill_child_pid(&state, "host", host_pid);
             return;
         }
         if host_log.is_none() {
@@ -1251,7 +1408,7 @@ fn host_pipeline(
         loop {
             if !inject::process_alive(host_pid) {
                 log_line(&state, "host: exited while settling before Erbium");
-                kill_named(&state, "host");
+                kill_child_pid(&state, "host", host_pid);
                 return;
             }
             let text = host_log.as_ref().map(|p| read_log_text(p)).unwrap_or_default();
@@ -1293,7 +1450,7 @@ fn host_pipeline(
         &|m| log_line(&state, format!("host: {m}")),
     ) {
         log_line(&state, format!("host Erbium.dll failed: {e}"));
-        kill_named(&state, "host");
+        kill_child_pid(&state, "host", host_pid);
         return;
     }
     log_line(&state, "host: Erbium loaded; waiting for game port");
@@ -1304,7 +1461,7 @@ fn host_pipeline(
     loop {
         if !inject::process_alive(host_pid) {
             log_line(&state, "host: exited while loading the island");
-            kill_named(&state, "host");
+            kill_child_pid(&state, "host", host_pid);
             return;
         }
         if host_log_path.is_none() {
@@ -1336,7 +1493,7 @@ fn host_pipeline(
         }
         if island.elapsed() > Duration::from_secs(300) {
             log_line(&state, "host: did not open the game port within 300s");
-            kill_named(&state, "host");
+            kill_child_pid(&state, "host", host_pid);
             return;
         }
         thread::sleep(Duration::from_millis(500));
@@ -1619,6 +1776,16 @@ fn terminate_children(state: &AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_request_parses_pid_and_reason() {
+        let p = std::env::temp_dir().join(format!("asteria-restart-{}.txt", std::process::id()));
+        fs::write(&p, "12345 win\n").unwrap();
+        assert_eq!(read_restart_request(&p), Some((12345, "win".to_string())));
+        fs::write(&p, "not a pid").unwrap();
+        assert_eq!(read_restart_request(&p), None);
+        let _ = fs::remove_file(&p);
+    }
 
     #[test]
     fn ini_updates_existing_and_missing_keys() {
