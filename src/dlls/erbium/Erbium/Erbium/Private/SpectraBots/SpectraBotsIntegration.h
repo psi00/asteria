@@ -17,6 +17,7 @@
 #include "BotSeason.h"
 #include "BotLootPlan.h"
 #include "BotEditPlan.h"
+#include "BotPieceControl.h"
 #include "BotMetrics.h"
 #include "MatchStartGate.h"
 #include "SyndicateTelemetry.h"
@@ -599,6 +600,8 @@ namespace SpectraBots
         float FireThreatTime=0, CoverFocusTime=0;
         int BoxFaces=0; FVector BoxOrigin{};
         float TarpCooldown=0,BlockedRamps=0,UnstickCooldown=0;FVector FrozenAnchor{};float FrozenTime=0;int FrozenStage=0;FVector RampStallAnchor{};float RampStallTime=0;float WeaponShowCheck=0;bool RampWallPending=false;float MobilityFlight=0,MobilityCooldown=0,MobilityLastZ=0,MobilityAge=0;int MobilityKind=0,TunnelStep=0;bool MobilityApex=false;FVector MobilityStart{},MobilityGoal{};double GroundZ=-1.e9;float GroundCheck=0;bool SurgeDanger=false;float EdgeCheck=0;int EdgeStops=0;float PieceCooldown=0,PeekTimer=0,ConeCooldown=0;bool Peeking=false;ULONGLONG BuildBackoffUntil=0;int BuildFailStreak=0,HighSpotTried=-1,NearbyOthers=0;float ThirdPartyCheck=0,RepairCooldown=0,HealTime=0,HealCooldown=0,HealVitals=0;int HealSlot=-1;TWeakObjectPtr<ABuildingSMActor> PeekPiece;
+        // Piece control (BotPieceControl.h): take/retake cooldowns, fumble counters and the deny clock.
+        SyndicatePieceControl::Memory PieceControl;
         // Edit peeks (BotEditPlan.h): the pattern last cut, how many times in a row, and the window/hand-off
         // delay the plan asked for. The streak goes stale after a few quiet seconds so a new fight starts fresh.
         int PeekPattern=int(SyndicateEdit::Pattern::Count),PeekStreak=0,PeekCount=0;double PeekLastAt=0;float PeekWindowPlan=.8f,PeekDelayPlan=.4f;
@@ -8822,6 +8825,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         return 0;
     }
     inline bool UpdateWallTake(Bot& B,float DT);
+    inline bool UpdateProactiveWallTake(Bot& B,float DT);
     // One bot hit on a pawn (gun or pickaxe): shield, health, knock/kill events, stats.
     // Returns 0 when the target survives, 1 when it is down/dead (stop firing), 2 when damage is blocked.
     // The bush you can wear (Season 2's Christmas bush and later bushes) falls off when you are hit. Bot shots are applied
@@ -8983,6 +8987,8 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
             if(E && !E->bActorIsBeingDestroyed && E->GetHealth()>0 && !E->IsDBNO() && S && S->TeamIndex!=B.State->TeamIndex){B.Enemy=E;B.CombatSense=(std::max)(B.CombatSense,B.WallAttackTime);}
             else B.WallAttackTime=0;}
         if(BuildFightSeason() && UpdateWallTake(B,DT))return true;
+        // Piece control on an intact enemy wall (take / retake / floor deny) before the generic combat code.
+        if(BuildFightSeason() && UpdateProactiveWallTake(B,DT))return true;
         if(BuildFightSeason() && AllowPursuit && B.Enemy.Get() && B.BuildExitTime<=0){
             auto P=B.Pawn->K2_GetActorLocation();
             if(B.CombatProgressTime<=0)B.CombatProgressAnchor=P;
@@ -10147,7 +10153,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         // Melee montage drives the swing; the ranged-fire batch would restart weapon activation.
         if(auto Notify=W->GetFunction("OnRep_LastFireTimeVerified"))W->ProcessEvent(Notify,nullptr);
         W->ForceNetUpdate();B.Firing=true;B.BurstTime=.45f;
-        const bool TakeEligible=BuildFightSeason() && B.Skill>=2 && B.Enemy.Get() && Wall->bPlayerPlaced && Wall->Team!=B.State->TeamIndex && Wall->Class->Name.ToString().find("Solid")!=std::string::npos;
+        const bool TakeEligible=BuildFightSeason() && B.Skill>=1 && B.Enemy.Get() && Wall->bPlayerPlaced && Wall->Team!=B.State->TeamIndex && Wall->Class->Name.ToString().find("Solid")!=std::string::npos;
         auto TakeLocation=Wall->K2_GetActorLocation();auto TakeRotation=Wall->K2_GetActorRotation();
         ReplicateBotShot(B,Wall,Point,Normal,false,false,50.f,true); // pickaxe impact sound on the wall/prop
         DamageBotBuilding(B,Wall,50.f,W,Point,Normal);
@@ -10295,6 +10301,52 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         auto Edited=Replace(Wall,1,NewClass,Wall->CurrentBuildingLevel,0,false,B.Controller);
         if(Edited){Edited->bPlayerPlaced=true;if(Edited->HasbCanBeDamaged())Edited->bCanBeDamaged=true;Edited->Team=B.State->TeamIndex;if(Edited->HasTeamIndex())Edited->TeamIndex=B.State->TeamIndex;Edited->ForceNetUpdate();EndBotBuild(B);B.WallAttackTime=3.f;B.WallAttackEnemy=B.Enemy;B.CombatSense=3.f;B.Target=B.Enemy.Get()->K2_GetActorLocation();B.Pursuing=true;B.BuildCooldown=3.f;AppendBotLog("wall take: edited owned wall; reacquiring opponent\n");}
         return Edited!=nullptr;
+    }
+
+    // Proactive piece control on an INTACT wall (BotPieceControl.h). The old path only ever claimed a slot
+    // after navigation happened to block on an enemy wall and the pickaxe broke it; a bot standing next to
+    // an enemy wall in a box fight now decides to take it, and to take it back once if they replace it.
+    // Every action still runs through the normal harvest + wall-take machinery: materials are spent, the
+    // placement is checked by CantBuild_, and a fumbled attempt just costs time.
+    inline bool UpdateProactiveWallTake(Bot& B,float DT){
+        namespace PC=SyndicatePieceControl;
+        auto& M=B.PieceControl;
+        const auto T=PC::ForSkill(B.Skill);
+        if(!T.Enabled || !B.Pawn || B.Eliminated || B.Pawn->IsDBNO() || !B.State || B.Harvesting || B.Peeking || B.BuildModeTime>0)return false;
+        auto E=B.Enemy.Get();
+        if(!E || E->bActorIsBeingDestroyed || E->GetHealth()<=0 || E->IsDBNO())return false;
+        const auto P=B.Pawn->K2_GetActorLocation(),Aim=E->K2_GetActorLocation();
+        PC::Snapshot S;
+        S.Skill=B.Skill;S.Distance=float(FlatDistance(P,Aim));S.HeightDelta=float(Aim.Z-P.Z);
+        S.EnemyVisible=B.EnemyVisible;S.UnderFire=B.IncomingFire>0;S.Peeking=B.Peeking;S.BuildBlocked=BotBuildBlocked(B);
+        S.BuildReady=B.BuildCooldown<=0;S.Mats=BuildingMaterials(B);
+        ABuildingSMActor* EnemyWall=nullptr;
+        {auto From=P;From.Z+=50;auto To=Aim;To.Z+=35;bool Hit=false;FVector Point{},N{};AActor* Actor=nullptr;
+         if(ProbeGround(B.Pawn,From,To,2,Hit,Point,N,&Actor) && Hit && Actor)if(auto Piece=Actor->Cast<ABuildingSMActor>();Piece && !Piece->bDestroyed && !Piece->bActorIsBeingDestroyed){
+            const bool Ours=Piece->bPlayerPlaced && Piece->Team==B.State->TeamIndex;
+            S.OwnWallBetween=Ours;
+            // Only an adjacent, player-built, enemy solid wall can be taken by hand; a wall further away has to
+            // be broken from range first, which the existing combat code already does.
+            if(!Ours && Piece->bPlayerPlaced && Piece->Team!=B.State->TeamIndex && FlatDistance(P,Point)<260.f &&
+               Piece->Class->Name.ToString().find("Solid")!=std::string::npos){S.EnemyWallBetween=true;EnemyWall=Piece;}
+         }}
+        const auto D=PC::Decide(M,S,T,DT,float(rand()%1000)/1000.f);
+        if(D.M==PC::Move::TakeWall || D.M==PC::Move::RetakeWall){
+            if(!EnemyWall){PC::Report(M,D.M,false);return false;}
+            char L[200];snprintf(L,sizeof(L),"piece control: %s (%.0f away, %d mats)\n",D.Why,S.Distance,BuildingMaterials(B));AppendBotLog(L);
+            // Swing at that wall: the harvest path breaks it and sets WallTakePending, then UpdateWallTake
+            // claims the slot with our own wall and edits it open.
+            B.Target=EnemyWall->K2_GetActorLocation();B.FarmWalk=0;
+            const bool Swung=HarvestBlockingWall(B,DT);
+            PC::Report(M,D.M,Swung || B.WallTakePending);
+            return Swung;
+        }
+        if(D.M==PC::Move::DenyFloor){
+            auto Cell=Aim;Cell.Z+=299;
+            if(BuildCone(B,Cell,true)){AppendBotLog("piece control: floor deny above the opponent\n");PC::Report(M,D.M,true);StopBotFire(B);return true;}
+            return false;
+        }
+        return false;
     }
 
     inline bool RouteThroughEntrance(Bot& B, AActor* Loot)
