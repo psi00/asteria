@@ -16,6 +16,7 @@
 #include "BotMotion.h"
 #include "BotSeason.h"
 #include "BotLootPlan.h"
+#include "BotMetrics.h"
 #include "MatchStartGate.h"
 #include "SyndicateTelemetry.h"
 #include "SyndicateHangWatch.h"
@@ -682,6 +683,8 @@ namespace SpectraBots
         TWeakObjectPtr<AActor> LootTarget;
         std::vector<TWeakObjectPtr<AActor>> FailedLoot;
         int ChestsOpened = 0, GunsPickedUp = 0, DoorsOpened = 0, WallsBuilt = 0;
+        // Phase 0 metrics: landing/first-gun observation (SyndicateMetrics::Counters does the accounting).
+        bool MetricsLanded = false, MetricsArmed = false; double MetricsLandedAt = 0;
         // Dedicated guard/boss behaviour: hold a POI, engage players who enter the leash radius, never loot,
         // rotate with the storm or behave like a normal battle-royale player.
         bool GuardMode = false;
@@ -716,6 +719,9 @@ namespace SpectraBots
         (void)B;return T;
     }
     inline int MinimumFillBots=0;
+    // Phase 0 baseline (docs/bots/plan.md): one counter set per match, fed by the log lines the bot stack
+    // already writes plus the two timing observations below. Printed as a single "bot metrics:" line.
+    inline SyndicateMetrics::Counters BotMetrics;
     inline void AppendBotLog(const char* Text);
     inline SyndicateBotSkill::Profile TierProfile(int Tier){
         auto Profile=SyndicateBotSkill::Get(Tier);
@@ -861,6 +867,9 @@ namespace SpectraBots
                 Log.open(Path,(!Error && Size>20u*1024u*1024u)?std::ios::trunc:std::ios::app);
             }
         }
+        // Baseline instrumentation: classify the line before it is dropped by the size caps, so the
+        // counters still describe the match when the log itself is truncated.
+        BotMetrics.Line(Text);
         if(!Log || Written>50u*1024u*1024u)return;
         Written+=strlen(Text);Log<<Text;auto Now=GetTickCount64();
         if(Now>=NextFlush){Log.flush();NextFlush=Now+1000;}
@@ -3300,6 +3309,7 @@ namespace SpectraBots
     // One pickaxe hit on a map prop: same accounting everywhere (farm, blocking walls, ledge/roof swings).
     inline void AddBotHarvestMaterial(Bot& B,ABuildingSMActor* Piece){
         if(!Piece || Piece->bPlayerPlaced)return;
+        BotMetrics.Add(SyndicateMetrics::Kind::FarmSwing); // one pickaxe hit on a map prop
         auto CN=std::string(Piece->Class->Name.ToString().c_str());int* Stack=&B.WoodBudget;
         const int Type=Piece->HasResourceType()?int(Piece->ResourceType):-1;
         if(Type==1)Stack=&B.StoneBudget;else if(Type==2)Stack=&B.MetalBudget;else if(Type==0)Stack=&B.WoodBudget;
@@ -15239,6 +15249,13 @@ for(auto T=(const UStruct*)V->Class;T;T=T->GetSuper())Dump(T);
                 // Finalize a dead airborne pawn before landing can move or replace it.
                 if(Bot.bLanding && (!Bot.Pawn || Bot.Pawn->bActorIsBeingDestroyed || (Bot.Pawn->GetHealth()<=0 && !Bot.Pawn->IsDBNO()))){FinishElimination(Bot,nullptr,nullptr);continue;}
                 UpdateBotLanding(Bot, DeltaSeconds);
+                // Phase 0 metrics: landing miss distance from the chosen spot, then seconds from landing to the
+                // first gun in hand (the number the fast-loot work is judged on).
+                if(Bot.bLanded && !Bot.MetricsLanded){Bot.MetricsLanded=true;Bot.MetricsLandedAt=TelemetryNow();
+                    auto At=Bot.Pawn?Bot.Pawn->K2_GetActorLocation():Bot.LandSpot;
+                    BotMetrics.Observe(SyndicateMetrics::Kind::Landed,FlatDistance(At,Bot.LandSpot));}
+                if(Bot.MetricsLanded && !Bot.MetricsArmed && Bot.HasGun && Bot.Pawn && !Bot.Eliminated){
+                    Bot.MetricsArmed=true;BotMetrics.Observe(SyndicateMetrics::Kind::Armed,TelemetryNow()-Bot.MetricsLandedAt);}
                 if (Bot.Eliminated || !Bot.bLanded) continue; // still diving / waiting for a pawn
             }
             if (LandingTime && Bot.bLanded && UpdateBotStorm(Bot,DeltaSeconds)) {SetBotReason(Bot,"in-storm: escaping");continue;}
@@ -15733,6 +15750,24 @@ for(auto T=(const UStruct*)V->Class;T;T=T->GetSuper())Dump(T);
         UpdateExperienceStore();
         LogTime += DeltaSeconds;
         {static float BrainTime=0;BrainTime+=DeltaSeconds;if(BrainTime>=30.f){BrainTime=0;bool Any=false;for(auto& B:Bots)if(B.bLanded && DevBotStanding(B)){Any=true;break;}if(Any)BotBrainReport(false);}}
+        // Phase 0 metrics line every two minutes: the baseline the later behaviour PRs are measured against.
+        {static float MetricsTime=0;MetricsTime+=DeltaSeconds;if(MetricsTime>=120.f){MetricsTime=0;
+            unsigned Landed=0;for(auto& B:Bots)if(B.bLanded && DevBotStanding(B))++Landed;
+            if(Landed){
+                auto Line=BotMetrics.Summary(Landed);AppendBotLog((Line+"\n").c_str());
+                if(SyndicateTelemetry::Active())SyndicateTelemetry::Emit("bot_metrics",TelemetryNow(),SyndicateTelemetry::Fields()
+                    .Int("bots",int(Landed)).Int("chests",int(BotMetrics.Of(SyndicateMetrics::Kind::Chest)))
+                    .Int("stalls",int(BotMetrics.Of(SyndicateMetrics::Kind::LootStall)))
+                    .Int("gaveUp",int(BotMetrics.Of(SyndicateMetrics::Kind::LootGiveUp)))
+                    .Int("farmSwings",int(BotMetrics.Of(SyndicateMetrics::Kind::FarmSwing)))
+                    .Int("wallTakeOk",int(BotMetrics.Of(SyndicateMetrics::Kind::WallTakeOk)))
+                    .Int("wallTakeDenied",int(BotMetrics.Of(SyndicateMetrics::Kind::WallTakeDenied)))
+                    .Int("edits",int(BotMetrics.Of(SyndicateMetrics::Kind::EditOk)))
+                    .Int("editFails",int(BotMetrics.Of(SyndicateMetrics::Kind::EditFail)))
+                    .Int("boxUps",int(BotMetrics.Of(SyndicateMetrics::Kind::BoxUp)))
+                    .Int("pressure",int(BotMetrics.Of(SyndicateMetrics::Kind::Pressure)))
+                    .Num("firstGunSeconds",BotMetrics.Mean(SyndicateMetrics::Kind::Armed)));
+            }}}
         if (LogTime >= 10.f) {
             LogTime = 0.f;
             int BadParts = 0, LandedCount = 0;
