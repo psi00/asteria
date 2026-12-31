@@ -16,6 +16,7 @@
 #include "BotMotion.h"
 #include "BotSeason.h"
 #include "BotLootPlan.h"
+#include "BotEditPlan.h"
 #include "BotMetrics.h"
 #include "MatchStartGate.h"
 #include "SyndicateTelemetry.h"
@@ -598,6 +599,9 @@ namespace SpectraBots
         float FireThreatTime=0, CoverFocusTime=0;
         int BoxFaces=0; FVector BoxOrigin{};
         float TarpCooldown=0,BlockedRamps=0,UnstickCooldown=0;FVector FrozenAnchor{};float FrozenTime=0;int FrozenStage=0;FVector RampStallAnchor{};float RampStallTime=0;float WeaponShowCheck=0;bool RampWallPending=false;float MobilityFlight=0,MobilityCooldown=0,MobilityLastZ=0,MobilityAge=0;int MobilityKind=0,TunnelStep=0;bool MobilityApex=false;FVector MobilityStart{},MobilityGoal{};double GroundZ=-1.e9;float GroundCheck=0;bool SurgeDanger=false;float EdgeCheck=0;int EdgeStops=0;float PieceCooldown=0,PeekTimer=0,ConeCooldown=0;bool Peeking=false;ULONGLONG BuildBackoffUntil=0;int BuildFailStreak=0,HighSpotTried=-1,NearbyOthers=0;float ThirdPartyCheck=0,RepairCooldown=0,HealTime=0,HealCooldown=0,HealVitals=0;int HealSlot=-1;TWeakObjectPtr<ABuildingSMActor> PeekPiece;
+        // Edit peeks (BotEditPlan.h): the pattern last cut, how many times in a row, and the window/hand-off
+        // delay the plan asked for. The streak goes stale after a few quiet seconds so a new fight starts fresh.
+        int PeekPattern=int(SyndicateEdit::Pattern::Count),PeekStreak=0,PeekCount=0;double PeekLastAt=0;float PeekWindowPlan=.8f,PeekDelayPlan=.4f;
         // Seasons 4-6 cone-covered ramp rush: the cone over the last stair, its cell, age and whether it is edited open.
         TWeakObjectPtr<ABuildingSMActor> RushCone;FVector RushConeCell{};float RushConeAge=0,RushConeHeight=384,RushConeStall=0,RushConeLastZ=0;bool RushConeOpen=false;int RushConesBuilt=0,RushConeTurn=0;float RushConeYaw=0;float NinetyCooldown=0,SafeReload=0,RetreatTime=0,RetreatCooldown=0,EdgeBypass=0;int NinetySide=1;float FightBack=0,FightBackDelay=0;bool Falling=false;char FallCause[128]{};double FallStartZ=0;float FallHealth=0,FallSaveCooldown=0;bool HoldBoxed=false;FVector HoldSpot{};float PanicCooldown=0,PanicVitals=-1,PanicStep=0;int PanicFaces=0,PanicMisses=0;FVector PanicOrigin{};TWeakObjectPtr<AActor> PanicThreat;
         // Syndicate-style 90s: an upper platform and wall are paid for before each
@@ -5057,14 +5061,16 @@ namespace SpectraBots
     }
     // Native edit of one of the bot's OWN pieces, through the same ReplaceBuildingActor path the
     // server uses for player edits. Enemy pieces are never edited (take them over first).
-    inline ABuildingSMActor* BotEditOwnPiece(Bot& B,ABuildingSMActor* Piece,std::initializer_list<const char*> Shapes,const char* What){
+    //   Shapes/Count: class suffixes tried in order (BotEditPlan.h hands them over that way),
+    //   the initializer_list overload below is the literal form the rest of the file uses.
+    inline ABuildingSMActor* BotEditOwnPiece(Bot& B,ABuildingSMActor* Piece,const char* const* Shapes,int Count,const char* What){
         if(!ReplaceBuildingActor_ || !SharedBotSeason() || !Piece || Piece->bDestroyed || Piece->bActorIsBeingDestroyed || !B.State || !B.Controller)return nullptr;
         if(!Piece->bPlayerPlaced || Piece->Team!=B.State->TeamIndex)return nullptr;
         if(Piece->HasEditingPlayer() && Piece->EditingPlayer)return nullptr;
         auto N=std::string(Piece->Class->Name.ToString().c_str());
         if(N.rfind("PBWA_",0)!=0 || N.size()<10)return nullptr;
         auto Base=N.substr(0,8);const UClass* Type=nullptr;std::string Used;
-        for(auto Shape:Shapes){auto Name=Base+Shape+"_C";if(Name==N)return nullptr;if(auto T=FindClass(Name.c_str())){Type=T;Used=Name;break;}}
+        for(int I=0;I<Count;++I){auto Shape=Shapes[I];if(!Shape)continue;auto Name=Base+Shape+"_C";if(Name==N)return nullptr;if(auto T=FindClass(Name.c_str())){Type=T;Used=Name;break;}}
         if(!Type){static std::unordered_set<std::string> Logged;if(Logged.insert(What).second)AppendBotLog((std::string("edit: no native class for ")+What+", using fallback\n").c_str());return nullptr;}
         if(!BeginBotBuild(B,true))return nullptr;
         TSubclassOf<AActor> NewClass;NewClass.ClassPtr=Type;
@@ -5074,6 +5080,11 @@ namespace SpectraBots
             ++StatEdits;AppendBotLog((std::string("edit: ")+What+" -> "+Used+"\n").c_str());}
         EndBotBuild(B);
         return Edited;
+    }
+    // Literal form used across the file: the shapes are tried in the order given.
+    inline ABuildingSMActor* BotEditOwnPiece(Bot& B,ABuildingSMActor* Piece,std::initializer_list<const char*> Shapes,const char* What){
+        std::vector<const char*> List(Shapes);
+        return BotEditOwnPiece(B,Piece,List.data(),int(List.size()),What);
     }
     // Edit-to-shot delay: after a bot opens one of its walls it needs time to switch from the edit tool
     // back to the gun and aim (OG pullout plus reaction), so a player watching that wall can react,
@@ -8653,16 +8664,64 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
             if(K==SyndicateBuildFight::Gun::Shotgun)S.HasShotgun=true;if(K==SyndicateBuildFight::Gun::Rifle)S.HasRifle=true;}
         S.Equipped=BuildFightGunKind(B.LootedWeapon);
     }
+    // ---- edit peeks through the plan (BotEditPlan.h) -------------------------------------------
+    // What the bot knows before it cuts an opening: its tier, the range, whether it is holding a shotgun,
+    // whether the opponent is already aiming at the wall, and how often it has already peeked this fight.
+    inline SyndicateEdit::Snapshot BotPeekSnapshot(Bot& B,const FVector& P,const FVector& Aim,bool UnderFire){
+        SyndicateEdit::Snapshot S;
+        S.Skill=B.Skill;
+        S.Distance=float(FlatDistance(P,Aim));
+        for(auto& Slot:B.Inventory)if(Slot.Definition && BuildFightGunKind(Slot.Definition)==SyndicateBuildFight::Gun::Shotgun){S.HasShotgun=true;break;}
+        S.UnderFire=UnderFire || B.IncomingFire>0;
+        S.EnemyPreAiming=B.EnemyVisible && B.IncomingFire>0; // they are already shooting at the wall we are behind
+        // Streaks go stale: a peek from four seconds ago has nothing to do with this opening.
+        if(TelemetryNow()-B.PeekLastAt>4.0){B.PeekStreak=0;B.PeekCount=0;B.PeekPattern=int(SyndicateEdit::Pattern::Count);}
+        S.PeeksThisFight=B.PeekCount;S.SameStreak=B.PeekStreak;S.Last=SyndicateEdit::Pattern(B.PeekPattern);
+        return S;
+    }
+    // Cut an opening according to the plan. Returns the edited piece, or null when the bot holds cover
+    // instead (the plan said reset, or the edit did not take). Logs every outcome so a match log shows
+    // whether a fight's peeks were clean or fumbled.
+    inline ABuildingSMActor* BotCutPeek(Bot& B,ABuildingSMActor* Own,const FVector& P,const FVector& Aim,bool UnderFire){
+        if(!Own)return nullptr;
+        const auto Snap=BotPeekSnapshot(B,P,Aim,UnderFire);
+        const float Roll=float(rand()%1000)/1000.f;
+        const auto Plan=SyndicateEdit::Decide(Snap,Roll);
+        if(!Plan.Ok){AppendBotLog((std::string("edit: holding cover instead of opening again (")+Plan.Name+")\n").c_str());return nullptr;}
+        const bool Fresh=Snap.SameStreak==0;
+        if(!SyndicateEdit::Succeeds(B.Skill,Plan.P,Roll,Fresh)){
+            char L[140];snprintf(L,sizeof(L),"edit: %s did not take (skill %d), wall stays solid\n",Plan.Name,B.Skill);AppendBotLog(L);
+            // A fumbled edit still counts as a peek attempt: the bot is stuck behind its wall for a moment.
+            B.PeekCount++;B.PeekStreak++;B.PeekLastAt=TelemetryNow();B.PeekPattern=int(Plan.P);
+            return nullptr;}
+        // Right-hand peek, as far as a whole-piece edit allows: step to the side of the opening first, so the
+        // bot's body sits behind the wall and the opening is on its right (negative stance) when it fires.
+        if(Plan.Stance!=0.f && B.Pawn){
+            double DX=Aim.X-P.X,DY=Aim.Y-P.Y,L=(std::max)(1.,sqrt(DX*DX+DY*DY));
+            FVector Side{};Side.X=float(-DY/L);Side.Y=float(DX/L);
+            if(Plan.Stance<0){Side.X=-Side.X;Side.Y=-Side.Y;}
+            if(WalkableAhead(B.Pawn,P,Side,float(fabs(Plan.Stance)),false))B.Pawn->AddMovementInput(Side,1.f,true);
+        }
+        auto Opened=BotEditOwnPiece(B,Own,Plan.Shapes(),Plan.ShapeCount(),Plan.Name);
+        if(Opened){
+            B.PeekWindowPlan=Plan.Window;B.PeekDelayPlan=Plan.Delay;
+            B.PeekCount++;B.PeekStreak=Plan.P==SyndicateEdit::Pattern(B.PeekPattern)?B.PeekStreak+1:1;
+            B.PeekPattern=int(Plan.P);B.PeekLastAt=TelemetryNow();
+            B.FireCooldown=(std::max)(B.FireCooldown,Plan.Delay);
+        } else { B.PeekCount++;B.PeekStreak++;B.PeekLastAt=TelemetryNow();B.PeekPattern=int(Plan.P); }
+        return Opened;
+    }
     // Opens one of our own walls toward the opponent (same edit path as the existing edit peek).
     inline bool BuildFightPeek(Bot& B,FVector P,FVector Aim,float Window){
         auto From=P,To=Aim;From.Z+=50;To.Z+=35;bool Hit=false;FVector Point{},N{};AActor* Actor=nullptr;
         if(!ProbeGround(B.Pawn,From,To,2,Hit,Point,N,&Actor) || !Hit || !Actor)return false;
         auto Own=Actor->Cast<ABuildingSMActor>();
         if(!Own || !Own->bPlayerPlaced || Own->Team!=B.State->TeamIndex || Own->bDestroyed || Own->Class->Name.ToString().find("Solid")==std::string::npos)return false;
-        const double Close=FlatDistance(P,Aim);
-        ABuildingSMActor* Opened=Close<900?BotEditOwnPiece(B,Own,{"ArchwayLarge","Archway","WindowC","Windows"},"arch peek"):BotEditOwnPiece(B,Own,{"WindowC","Windows","BrickWindows","ArchwayLarge"},"window peek");
+        const double Close=FlatDistance(P,Aim);(void)Close;
+        // The opening itself (which shape, how wide, right-hand stance, fumble chance) comes from the plan.
+        ABuildingSMActor* Opened=BotCutPeek(B,Own,P,Aim,B.BuildFightView.UnderFire);
         if(!Opened)return false;
-        B.PeekPiece=Opened;B.Peeking=true;{const float Delay=BotEditShotDelay(B);B.FireCooldown=(std::max)(B.FireCooldown,Delay);B.PeekTimer=(std::max)(Window,Delay+.45f);}B.EnemyVisible=true;
+        B.PeekPiece=Opened;B.Peeking=true;{const float Delay=(std::max)(B.PeekDelayPlan,BotEditShotDelay(B));B.FireCooldown=(std::max)(B.FireCooldown,Delay);B.PeekTimer=(std::max)((std::max)(Window,B.PeekWindowPlan),Delay+.45f);}B.EnemyVisible=true;
         return true;
     }
     // Runs the build-fight module for this tick.
@@ -9136,10 +9195,10 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
                 if(ProbeGround(B.Pawn,From,To,2,Hit,Point,Normal,&Actor) && Hit && Actor && Actor!=Enemy && FlatDistance(P,Point)<300){
                     auto Own=Actor->Cast<ABuildingSMActor>();
                     if(Own && Own->bPlayerPlaced && Own->Team==B.State->TeamIndex && !Own->bDestroyed && Own->Class->Name.ToString().find("Solid")!=std::string::npos){
-                        // Shotgun range: door/arch edit; farther: window edit. Falls back to opening the wall.
-                        ABuildingSMActor* Opened=Close<900?BotEditOwnPiece(B,Own,{"ArchwayLarge","Archway","WindowC","Windows"},"arch peek"):BotEditOwnPiece(B,Own,{"WindowC","Windows","BrickWindows","ArchwayLarge"},"window peek");
+                        // Which opening (window / right-hand window / arch) is the plan's call.
+                        ABuildingSMActor* Opened=BotCutPeek(B,Own,P,Aim,B.IncomingFire>0);
                         if(Opened)B.PeekPiece=Opened;else {Own->K2_DestroyActor();B.PeekPiece={};}
-                        B.Peeking=true;B.PeekTimer=B.Skill>=3?.9f:1.3f;B.PieceCooldown=B.Skill>=3?2.5f:4.f;
+                        B.Peeking=true;B.PeekTimer=(std::max)(B.PeekWindowPlan,B.Skill>=3?.9f:1.3f);B.PieceCooldown=B.Skill>=3?2.5f:4.f;
                         {const float Delay=BotEditShotDelay(B);B.FireCooldown=(std::max)(B.FireCooldown,Delay);B.PeekTimer=(std::max)(B.PeekTimer,Delay+.45f);}B.CombatSense=0;B.EnemyVisible=true;
                         AppendBotLog("edit peek: opened own wall toward opponent\n");return true;
                     }
@@ -9337,10 +9396,10 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
                 auto Own=Actor->Cast<ABuildingSMActor>();
                 if(Own && Own->bPlayerPlaced && Own->Team==B.State->TeamIndex && !Own->bDestroyed && FlatDistance(P,Point)<320 && !B.Peeking && B.PieceCooldown<=0
                    && SharedBotSeason() && B.Skill>=1 && Own->Class->Name.ToString().find("Solid")!=std::string::npos){
-                    const double Close=FlatDistance(P,Aim);
-                    ABuildingSMActor* Opened=Close<900?BotEditOwnPiece(B,Own,{"ArchwayLarge","Archway","WindowC","Windows"},"arch peek"):BotEditOwnPiece(B,Own,{"WindowC","Windows","BrickWindows","ArchwayLarge"},"window peek");
+                    const double Close=FlatDistance(P,Aim);(void)Close;
+                    ABuildingSMActor* Opened=BotCutPeek(B,Own,P,Aim,B.IncomingFire>0);
                     if(Opened){B.PeekPiece=Opened;B.Peeking=true;B.PieceCooldown=B.Skill>=3?2.f:3.f;
-                        {const float Delay=BotEditShotDelay(B);B.FireCooldown=(std::max)(B.FireCooldown,Delay);B.PeekTimer=Delay+.6f;}
+                        {const float Delay=(std::max)(B.PeekDelayPlan,BotEditShotDelay(B));B.FireCooldown=(std::max)(B.FireCooldown,Delay);B.PeekTimer=(std::max)(B.PeekWindowPlan,Delay+.6f);}
                         B.EnemyVisible=true;B.CombatSense=0;AppendBotLog("combat: lost sight behind own wall, edit-peeking toward opponent\n");return true;}
                 }
                 if(Own && Own->bPlayerPlaced && Own->Team==B.State->TeamIndex && AllowPursuit && B.CombatPeekTime<=0){
