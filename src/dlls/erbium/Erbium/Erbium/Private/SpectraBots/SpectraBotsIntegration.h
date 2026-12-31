@@ -7298,6 +7298,18 @@ namespace SpectraBots
         char L[256];snprintf(L,sizeof(L),"killfeed: %s victim=%s killer=%s cause=%s (%d)\n",What,Name(Victim).c_str(),Name(Killer).c_str(),Cause?Cause:"native",Value);
         AppendBotLog(L);
     }
+    // Force a dormant bot player state out to every connection after its replicated death
+    // data changed. FlushNetDormancy alone only wakes the actor for the current update, and
+    // the SetNetDormancy hook in NetDriver.cpp flushes each connection, which is what makes a
+    // dormant actor send again on the next tick.
+    inline void PublishVictimState(AFortPlayerStateAthena* Victim)
+    {
+        if(!Victim)return;
+        if(auto Flush=Victim->GetFunction("FlushNetDormancy"))Victim->ProcessEvent(Flush,nullptr);
+        Victim->SetNetDormancy(1);
+        Victim->ForceNetUpdate();
+    }
+
     inline void PublishKnockFeed(AFortPlayerStateAthena* Victim,AFortPlayerPawnAthena* VictimPawn,AFortPlayerStateAthena* Killer,AFortPlayerPawnAthena* KillerPawn,AActor* Causer,int CauseOverride=-1)
     {
         if(!Victim || !Victim->HasDeathInfo())return;
@@ -7317,8 +7329,41 @@ namespace SpectraBots
         if(FDeathInfo::HasDeathClassSlot())Info.DeathClassSlot=uint8(-1);
         if(FDeathInfo::HasbInitialized())Info.bInitialized=true;
         Victim->OnRep_DeathInfo();
-        Victim->ForceNetUpdate();
+        // The flush above ran before DeathInfo was written, and a dormant player state only
+        // replicates again once its connection dormancy is flushed. So the knock (and the
+        // elimination below) was written into a state no client was listening to: the feed
+        // stayed empty. Push the state again after publishing.
+        PublishVictimState(Victim);
         LogKillFeed("knock",Victim,Killer,Cause,Value);
+    }
+
+    // The elimination feed on 24.30 may also be driven by a per-controller component that the
+    // game feature creates for connected players (the earlier attempt asked the controller for
+    // that class by name and got null on the live host, so it never queued anything). Report
+    // once per match whether such an instance exists at all, so a playtest can tell "the feed
+    // is DeathInfo-driven" apart from "the feed component is there but we are not queueing".
+    inline void ReportEliminationFeed(AFortPlayerStateAthena* Victim)
+    {
+        static bool Reported=false;
+        if(Reported || !Victim)return;
+        Reported=true;
+        auto World=UWorld::GetWorld();
+        auto Net=World?(UNetDriver*)World->NetDriver:nullptr;
+        if(!Net)return;
+        auto PC=Net->ClientConnections.Num()>0?(AFortPlayerControllerAthena*)Net->ClientConnections[0]->PlayerController:nullptr;
+        if(!PC)return;
+        int Instances=0;std::string Classes;
+        for(int I=0;I<TUObjectArray::Num();++I){
+            auto Obj=TUObjectArray::GetObjectByIndex(I);
+            if(!Obj || !Obj->Class)continue;
+            const std::string Name=Obj->Class->Name.ToString().c_str();
+            if(Name.find("EliminationFeed")==std::string::npos && Name.find("KillFeed")==std::string::npos)continue;
+            ++Instances;
+            if(Classes.size()<160)Classes+=Name.substr(0,60)+" ";
+        }
+        char L[320];snprintf(L,sizeof(L),"killfeed: elimination feed objects=%d [%s] feed-class-on-controller=%d\n",
+            Instances,Classes.empty()?"-":Classes.c_str(),FindClass("FortControllerComponent_EliminationFeed")?1:0);
+        AppendBotLog(L);
     }
 
     inline void FinishElimination(Bot& B, AFortPlayerStateAthena* Killer, AFortPlayerPawnAthena* KillerPawn, bool Storm=false)
@@ -7389,6 +7434,11 @@ namespace SpectraBots
             if (FDeathInfo::HasbInitialized()) Info.bInitialized = true;
             Victim->OnRep_DeathInfo();
             LogKillFeed("elimination",Victim,Killer,Cause,Value);
+            // Publish after the state was flushed, not before: the flush at the top of the function
+            // ran while DeathInfo still held the knock/old values, so nothing about the elimination
+            // reached a client and the feed stayed empty for every bot death, including yours.
+            PublishVictimState(Victim);
+            ReportEliminationFeed(Victim);
         }
         if (Victim->HasPlace()) { Victim->Place = GS->PlayersLeft; Victim->OnRep_Place(); }
         if (Killer && Killer != Victim && Killer->TeamIndex != Victim->TeamIndex)
