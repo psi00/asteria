@@ -18,6 +18,7 @@
 #include "BotLootPlan.h"
 #include "BotEditPlan.h"
 #include "BotPieceControl.h"
+#include "BotCombatContext.h"
 #include "BotMetrics.h"
 #include "MatchStartGate.h"
 #include "SyndicateTelemetry.h"
@@ -602,6 +603,8 @@ namespace SpectraBots
         float TarpCooldown=0,BlockedRamps=0,UnstickCooldown=0;FVector FrozenAnchor{};float FrozenTime=0;int FrozenStage=0;FVector RampStallAnchor{};float RampStallTime=0;float WeaponShowCheck=0;bool RampWallPending=false;float MobilityFlight=0,MobilityCooldown=0,MobilityLastZ=0,MobilityAge=0;int MobilityKind=0,TunnelStep=0;bool MobilityApex=false;FVector MobilityStart{},MobilityGoal{};double GroundZ=-1.e9;float GroundCheck=0;bool SurgeDanger=false;float EdgeCheck=0;int EdgeStops=0;float PieceCooldown=0,PeekTimer=0,ConeCooldown=0;bool Peeking=false;ULONGLONG BuildBackoffUntil=0;int BuildFailStreak=0,HighSpotTried=-1,NearbyOthers=0;float ThirdPartyCheck=0,RepairCooldown=0,HealTime=0,HealCooldown=0,HealVitals=0;int HealSlot=-1;TWeakObjectPtr<ABuildingSMActor> PeekPiece;
         // Piece control (BotPieceControl.h): take/retake cooldowns, fumble counters and the deny clock.
         SyndicatePieceControl::Memory PieceControl;
+        // Combat context (BotCombatContext.h): press/hold/finish stance and its dwell/pressure clocks.
+        SyndicateCombatContext::Memory CombatContext;SyndicateCombatContext::Stance CombatStance=SyndicateCombatContext::Stance::Even;
         // Edit peeks (BotEditPlan.h): the pattern last cut, how many times in a row, and the window/hand-off
         // delay the plan asked for. The streak goes stale after a few quiet seconds so a new fight starts fresh.
         int PeekPattern=int(SyndicateEdit::Pattern::Count),PeekStreak=0,PeekCount=0;double PeekLastAt=0;float PeekWindowPlan=.8f,PeekDelayPlan=.4f;
@@ -6407,6 +6410,11 @@ namespace SpectraBots
         // so an aggressive bot answers fire the human would and a passive one tucks away. Clamped so no style
         // ever pushes recklessly at 100% or refuses to fight entirely.
         int PushPct=int((B.Skill>=3?75:55)*StyleOf(B).Press);PushPct=(std::max)(10,(std::min)(95,PushPct));
+        // Combat context (BotCombatContext.h): a bot that reads the fight as lost holds cover instead of
+        // pressing, and one that is clearly ahead presses more readily. Stance is from the last combat tick,
+        // which is right for a coarse "answer fire or turtle" decision - it is not a per-frame stat.
+        if(SyndicateCombatContext::HoldsCover(B.CombatStance))PushPct/=3;
+        else if(SyndicateCombatContext::Presses(B.CombatStance) || SyndicateCombatContext::Finishes(B.CombatStance))PushPct=(std::min)(95,PushPct+20);
         // Press the fight (wall toward the shooter and fight back) rather than turtle. No longer human-only:
         // healthy Medium+ bots answer bot fire the same way, so fights look like real build-fights instead of
         // both sides boxing. Health/material/distance/odds gates keep it from being a reckless rush.
@@ -8964,6 +8972,61 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         return 0;
     }
 
+    // ---- combat context (BotCombatContext.h) ---------------------------------------------------
+    // Only what the bot can perceive goes in: its own vitals, the opponent's vitals when hit markers or a
+    // broken shield revealed them (-1 otherwise), height, range, materials, weapon, and the same
+    // third-party/storm read the rest of the combat code already uses. No hidden enemy health.
+    inline SyndicateCombatContext::Snapshot ReadCombatContext(Bot& B,AFortPlayerPawnAthena* Enemy,FVector P,FVector Aim){
+        namespace CC=SyndicateCombatContext;
+        CC::Snapshot S;
+        S.Skill=B.Skill;
+        S.Health=BotHealthOf(B);S.Shield=CurrentBotShield(B.Pawn);
+        S.Mats=BuildingMaterials(B);
+        S.WeReloading=B.ReloadRemaining>0;
+        S.Press=StyleOf(B).Press;
+        S.StormClosing=B.RotatingToZone || (B.Pawn && B.Pawn->HasbIsInAnyStorm() && B.Pawn->bIsInAnyStorm);
+        S.ThirdPartyNear=B.NearbyOthers>=2;
+        if(Enemy && !Enemy->bActorIsBeingDestroyed){
+            S.EnemyVisible=B.EnemyVisible;
+            S.EnemyDBNO=Enemy->IsDBNO();
+            S.Distance=float(FlatDistance(P,Aim));
+            S.HeightDelta=float(Aim.Z-P.Z);
+            S.EnemyHasHeight=S.HeightDelta>200.f;
+            // Their vitals are only known when we can see them (a knocked opponent's bar is public too).
+            if(B.EnemyVisible || S.EnemyDBNO)S.EnemyVitals=Enemy->GetHealth()+CurrentBotShield(Enemy);
+        }
+        for(auto& Slot:B.Inventory){
+            if(!Slot.Definition)continue;
+            const auto K=BuildFightGunKind(Slot.Definition);
+            if(K==SyndicateBuildFight::Gun::Shotgun)S.HasShotgun=true;
+            if(Slot.Definition!=B.LootedWeapon)continue;
+            switch(K){
+            case SyndicateBuildFight::Gun::Shotgun:S.Equipped=CC::Role::Shotgun;break;
+            case SyndicateBuildFight::Gun::Rifle:S.Equipped=CC::Role::Rifle;break;
+            case SyndicateBuildFight::Gun::Smg:S.Equipped=CC::Role::Smg;break;
+            case SyndicateBuildFight::Gun::Sniper:S.Equipped=CC::Role::Sniper;break;
+            case SyndicateBuildFight::Gun::Pistol:S.Equipped=CC::Role::Pistol;break;
+            default:break;}
+        }
+        return S;
+    }
+    // Update the stance for this fight and log a transition (the log is how the balance reviews read it).
+    inline SyndicateCombatContext::Stance BotUpdateCombatContext(Bot& B,AFortPlayerPawnAthena* Enemy,FVector P,FVector Aim,float DT){
+        namespace CC=SyndicateCombatContext;
+        const auto S=ReadCombatContext(B,Enemy,P,Aim);
+        const auto T=CC::ForSkill(B.Skill);
+        const auto Before=B.CombatStance;
+        const auto Now=CC::Decide(B.CombatContext,S,T,DT);
+        if(Now!=Before){
+            B.CombatStance=Now;
+            char L[220];snprintf(L,sizeof(L),"combat context: %s -> %s (advantage %.2f, hp %.0f+%.0f, enemy %s, %.0fm, %d mats)\n",
+                CC::StanceName(Before),CC::StanceName(Now),B.CombatContext.LastAdvantage,BotHealthOf(B),CurrentBotShield(B.Pawn),
+                S.EnemyVitals>=0?std::to_string(int(S.EnemyVitals)).c_str():"unknown",S.Distance/100.f,BuildingMaterials(B));
+            AppendBotLog(L);
+        }
+        return Now;
+    }
+
     inline bool UpdateCombat(Bot& B, float DT, bool AllowPursuit=true)
     {
         // Never fire from the air. A bot that picked up a weapon before landing (seen at C1S6 Loot Lake) or
@@ -9148,6 +9211,12 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         auto Enemy = B.Enemy.Get();
         if (!Enemy || Enemy->bActorIsBeingDestroyed || (Enemy->GetHealth() <= 0 && !Enemy->IsDBNO()) ) { StopBotFire(B); return false; }
         auto Aim = Enemy->K2_GetActorLocation();
+        // Is this fight worth pressing, trading or breaking off? (advisory stance, see BotCombatContext.h)
+        BotUpdateCombatContext(B,Enemy,P,Aim,DT);
+        const bool ContextPeeking=SyndicateCombatContext::MayPeek(B.CombatStance);
+        if(SyndicateCombatContext::Finishes(B.CombatStance) && B.BuildFight.S==SyndicateBuildFight::State::Neutral){
+            // Knocked / nearly dead / reloading at close range: close the gap instead of trading from cover.
+            B.FightBack=(std::max)(B.FightBack,3.f);B.FightBackDelay=0.f;}
         // Arena third-party awareness: with two or more other opponents close by, do not chase or
         // push the current fight (it exposes us); keep shooting from position. Late moving zones
         // still push a weak, visible opponent to secure the elimination.
@@ -9195,8 +9264,10 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         B.PieceCooldown-=DT;B.ConeCooldown-=DT;
         if(BuildFightSeason() && B.Skill>=2 && !Enemy->IsDBNO() && !B.Harvesting && !BuildFighting){
             const double Close=FlatDistance(P,Aim);
+            // Defending or healing: hold the cover we have, do not cut new peeks or deny pieces.
+            const bool Aggressive=ContextPeeking;
             // 1. Edit peek: our own wall blocks a close opponent - open it, shoot, then close it.
-            if(!B.Peeking && B.PieceCooldown<=0 && Close<1600 && B.FireCooldown<=.4f){
+            if(Aggressive && !B.Peeking && B.PieceCooldown<=0 && Close<1600 && B.FireCooldown<=.4f){
                 auto From=P,To=Aim;From.Z+=50;To.Z+=35;bool Hit=false;FVector Point{},Normal{};AActor* Actor=nullptr;
                 if(ProbeGround(B.Pawn,From,To,2,Hit,Point,Normal,&Actor) && Hit && Actor && Actor!=Enemy && FlatDistance(P,Point)<300){
                     auto Own=Actor->Cast<ABuildingSMActor>();
@@ -9224,7 +9295,7 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
                 if(StartSyndicateNinety(B,Enemy,Aim,P))return true;
             }
             // 2. Cone the opponent: deny their roof / overhead angle in a close box fight.
-            if(B.ConeCooldown<=0 && Close>220 && Close<800 && fabs(P.Z-Aim.Z)<420 && BuildingMaterials(B)>=40){
+            if(Aggressive && B.ConeCooldown<=0 && Close>220 && Close<800 && fabs(P.Z-Aim.Z)<420 && BuildingMaterials(B)>=40){
                 B.ConeCooldown=B.Skill>=3?3.5f:6.f;auto Roof=Aim;Roof.Z+=299;
                 if(BuildCone(B,Roof))AppendBotLog("piece control: coned opponent\n");
             }
