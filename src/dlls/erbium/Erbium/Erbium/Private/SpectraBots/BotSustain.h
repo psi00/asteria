@@ -243,6 +243,34 @@ inline bool PropMaterial(const std::string& ClassName, Mat& Out) {
     if (Starts("car_") || Token("car") || Starts("sedan") || Starts("vehicle") || Starts("truck") || Starts("shippingcontainer")) { Out = Mat::Metal; return true; }
     return false;
 }
+// ---- harvest yield and weak points -----------------------------------------------------------
+// Real pickaxe income is not one flat number per hit: a weak-point hit (the blue circle) breaks the prop
+// faster and pays more, and big props (an oak, a boulder, a truck) pay more per hit than a fence or a
+// garden chair. These are behavioural heuristics for the host, kept in one place so they can be tuned
+// against a real 24.30 log (docs/bots/README.md) instead of being scattered through the swing code.
+//
+// Base per-hit yield by material role: wood is the cheapest to farm and the most used (boxes), metal the
+// slowest. Weak-point hits are worth half again as much.
+inline int HarvestYield(Mat Kind, float MaxHealth, bool WeakPoint) {
+    const int Base = Kind == Mat::Wood ? 8 : Kind == Mat::Stone ? 6 : 5;
+    // Prop size: small furniture/fences give less, big trees/rocks/vehicles more (clamped).
+    const float Scale = MaxHealth <= 1.f ? 1.f : std::clamp(MaxHealth / 250.f, .7f, 1.6f);
+    const float Multiplier = WeakPoint ? 1.5f : 1.f;
+    return (std::max)(3, int(std::lround(Base * Scale * Multiplier)));
+}
+
+// Chance a swing lands on the weak point. Bots do not have a crosshair to place: this is the tier's
+// "does the pickaxe land in the circle" chance, and it is deliberately not 100% even for the top tier.
+inline float WeakPointChance(int Skill) {
+    switch (std::clamp(Skill, 0, 4)) {
+    case 0: return .12f;
+    case 1: return .22f;
+    case 2: return .35f;
+    case 3: return .52f;
+    default: return .65f;
+    }
+}
+
 // Score of a candidate prop (higher is better; < 0 = skip).
 inline float PropScore(Mat Gives, Mat Want, float Distance, float Health, bool TakenByOther, const Tuning& T) {
     if (TakenByOther || Distance > T.FarmRadius || Health <= 1) return -1;
