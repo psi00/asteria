@@ -8,6 +8,52 @@
 #include "FortVolume.h"
 #include "GameplayTagContainer.h"
 
+// EFortCustomPartType changed its order on newer builds: 24.30 has Head, Hat,
+// Body, MiscOrTail, Backpack, Gameplay, Face instead of the old Head, Body,
+// Hat, Backpack, Charm, Face. Read the live enum so CharacterParts indices and
+// ServerChoosePart slot numbers match the running build instead of assuming
+// the 4.x layout.
+struct FSyndicateCharacterPartSlots
+{
+    int Head = 0, Hat = 2, Body = 1, MiscOrTail = -1, Backpack = 3, Gameplay = -1, Face = 5, NumTypes = 6;
+};
+
+inline const FSyndicateCharacterPartSlots& SyndicateCharacterPartSlots()
+{
+    static const FSyndicateCharacterPartSlots Slots = []
+    {
+        FSyndicateCharacterPartSlots S;
+        // Fallbacks follow the build's known enum order even if the live enum
+        // lookup fails: 23+ added Hat/MiscOrTail/Gameplay slots (Body=2, Backpack=4).
+        if (VersionInfo.FortniteVersion >= 23)
+        {
+            S.Hat = 1; S.Body = 2; S.MiscOrTail = 3;
+            S.Backpack = 4; S.Gameplay = 5; S.Face = 6; S.NumTypes = 7;
+        }
+        if (auto E = SDK::FindEnum("EFortCustomPartType"))
+        {
+            auto V = [&](const char* Name, int Fallback) {
+                int64 Value = E->GetValue(Name);
+                return Value >= 0 && Value < 8 ? int(Value) : Fallback;
+            };
+            S.Head = V("Head", S.Head);
+            S.Hat = V("Hat", S.Hat);
+            S.Body = V("Body", S.Body);
+            S.MiscOrTail = V("MiscOrTail", S.MiscOrTail);
+            S.Backpack = V("Backpack", S.Backpack);
+            S.Gameplay = V("Gameplay", S.Gameplay);
+            S.Face = V("Face", S.Face);
+            int MaxSlot = S.Head;
+            for (int Value : {S.Head, S.Hat, S.Body, S.MiscOrTail, S.Backpack, S.Gameplay, S.Face})
+                if (Value > MaxSlot) MaxSlot = Value;
+            int N = V("NumTypes", MaxSlot + 1);
+            S.NumTypes = N > MaxSlot && N <= 8 ? N : MaxSlot + 1;
+        }
+        return S;
+    }();
+    return Slots;
+}
+
 class UAthenaPickaxeItemDefinition : public UFortItemDefinition
 {
 public:

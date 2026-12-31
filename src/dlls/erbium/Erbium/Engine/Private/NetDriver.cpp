@@ -14,7 +14,7 @@ int ApplySyndicateStyles(AFortPlayerControllerAthena*, AFortPlayerPawnAthena*, U
 void ValidateSyndicateLegacyLocker(AFortPlayerControllerAthena*, AFortPlayerPawnAthena*) {}
 void SyndicateHumanStat(AFortPlayerControllerAthena*, AActor*, int, int) {}
 void SyndicateApplySiphonFor(AFortPlayerControllerAthena*) {}
-void SyndicateHeroPartsLegacy(UFortHeroType* Hero, const UObject* (&Parts)[6]) { SpectraBots::ResolveHeroParts(Hero, Parts); }
+void SyndicateHeroPartsLegacy(UFortHeroType* Hero, const UObject* (&Parts)[8]) { SpectraBots::ResolveHeroParts(Hero, Parts); }
 void SyndicateLateGameAdoptStormCenter() {}
 bool HandleSyndicateBotDeathReport(AFortPlayerControllerAthena* PC, FFortPlayerDeathReport& Report) { return SpectraBots::HandleDeathReport(PC, Report); }
 bool IsSyndicateFinalElimination(AFortPlayerPawnAthena* Pawn) { return Pawn && SpectraBots::FinalizingHumanPawn == Pawn; }

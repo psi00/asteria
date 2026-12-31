@@ -63,7 +63,7 @@ extern uint32 ServerAttemptAircraftJumpVft;
 // "Players" counter and the HUD players-remaining counter.
 extern uint64_t NotifyGameMemberAdded_;
 extern uint64_t ApplyCharacterCustomization;
-void SyndicateHeroPartsLegacy(UFortHeroType* Hero,const UObject* (&Parts)[6]); // FortPlayerControllerAthena.cpp
+void SyndicateHeroPartsLegacy(UFortHeroType* Hero,const UObject* (&Parts)[8]); // FortPlayerControllerAthena.cpp
 extern uint64_t InitializePlayerGameplayAbilities_;
 extern uint64_t InternalTryActivateAbility_;
 
@@ -143,11 +143,195 @@ namespace SpectraBots
     template<typename T> inline const T* BotFindObject(const wchar_t* Path,const UClass* Class=T::StaticClass()){return (const T*)BotFindObject(Path,Class);}
 
     inline void AppendBotLog(const char* Text);
-    // Resolve a hero's Specializations -> CharacterParts on modern builds. On Fortnite
-    // 23+ (UE 5.1/5.2) a TSoftObjectPtr is 0x30 bytes, not the SDK's 0x28, so the
-    // array must be walked with the engine element size. Soft object fields are read
-    // by FSoftObjectPtr::GetPathString() at the modern offsets.
-    inline bool ResolveHeroParts(const UFortHeroType* Hero,const UObject* (&Parts)[6],bool bLog=false)
+    constexpr int BotMaxPartSlots=8;
+    inline bool BotOutfitComplete(const UObject* const* Parts)
+    {
+        auto& Slots=SyndicateCharacterPartSlots();
+        if(!Parts || Slots.Head<0 || Slots.Head>=BotMaxPartSlots || Slots.Body<0 || Slots.Body>=BotMaxPartSlots)return false;
+        return Parts[Slots.Head] && Parts[Slots.Body];
+    }
+    // The player state's CharacterParts array is a fixed-size reflected array whose
+    // length changed with the newer EFortCustomPartType order (6 entries on old
+    // builds, 7+ on 24.x). Resolve its real slot count before writing so newer part
+    // types are stored at their native enum indices without overrunning the array.
+    inline const UObject** BotStateCharacterParts(AFortPlayerStateAthena* State,int& OutCount)
+    {
+        OutCount=0;
+        if(!State)return nullptr;
+        auto PropertyDim=[](const UField* Prop)->int{
+            if(!Prop || Offsets::ElementSize<4)return 0;
+            uint32 Dim=GetFromOffset<uint32>(Prop,Offsets::ElementSize-4);
+            return Dim>=1 && Dim<=BotMaxPartSlots?int(Dim):0;
+        };
+        auto StructOff=State->GetOffset("CharacterParts",0x100000);
+        if(StructOff!=uint32(-1)){
+            auto Struct=FCustomCharacterParts::StaticStruct();
+            auto Inner=Struct?Struct->GetOffset("Parts"):uint32(-1);
+            if(Inner==uint32(-1))return nullptr;
+            int Count=PropertyDim(Struct->GetProperty("Parts"));
+            if(Count<=0 && Struct->GetPropertiesSize()>Inner)Count=int((Struct->GetPropertiesSize()-Inner)/sizeof(const UObject*));
+            if(Count<1)Count=SyndicateCharacterPartSlots().NumTypes;
+            if(Count>BotMaxPartSlots)Count=BotMaxPartSlots;
+            OutCount=Count;
+            auto& Ccp=GetFromOffset<FCustomCharacterParts>(State,StructOff);
+            return &GetFromOffset<const UObject*>(&Ccp,Inner);
+        }
+        const char* Name="CharacterParts";
+        auto Off=State->GetOffset(Name);
+        if(Off==uint32(-1)){Name="LocalCharacterParts";Off=State->GetOffset(Name);}
+        if(Off==uint32(-1))return nullptr;
+        int Count=PropertyDim(State->GetProperty(Name));
+        if(Count<=0)Count=SyndicateCharacterPartSlots().NumTypes;
+        if(Count>BotMaxPartSlots)Count=BotMaxPartSlots;
+        OutCount=Count;
+        return &GetFromOffset<const UObject*>(State,Off);
+    }
+    // 24.30 outfits carry their parts inline (BaseCharacterParts) and several builds
+    // changed the soft-pointer layout/size (0x28 on 4.x, 0x30 on UE5.1/5.2, 0x20 on
+    // UE5.3). Probe the actual stride/path offsets from the live array first instead
+    // of reading every entry at the SDK's guessed stride: a wrong stride made only
+    // entry 0 resolve and left bots with no outfit.
+    struct BotSoftPartLayout{int Stride,PkgOff,AssetOff,SubOff;const char* Name;};
+    inline bool BotReadSoftPath(const uint8* Entry,int PkgOff,int AssetOff,int SubOff,std::wstring& Out)
+    {
+        FName Package{};
+        memcpy(&Package,Entry+PkgOff,sizeof(FName));
+        if(Package.ComparisonIndex<=0 || Package.ComparisonIndex>20000000)return false;
+        auto Pkg=Package.ToWString();
+        if(Pkg.size()<3 || Pkg.size()>512)return false;
+        std::wstring Path(Pkg.c_str());
+        if(AssetOff>=0 && Path.find(L'.')==std::wstring::npos){
+            FName Asset{};
+            memcpy(&Asset,Entry+AssetOff,sizeof(FName));
+            if(Asset.ComparisonIndex>0 && Asset.ComparisonIndex<=20000000){
+                auto A=Asset.ToWString();
+                if(!A.empty() && A.size()<256 && A.find(L'/')==std::wstring::npos)Path+=L"."+std::wstring(A.c_str());
+            }
+        }
+        if(Path.find(L'.')==std::wstring::npos){
+            auto Slash=Path.find_last_of(L'/');
+            if(Slash!=std::wstring::npos && Slash+1<Path.size())Path+=L"."+Path.substr(Slash+1);
+        }
+        if(SubOff>=0){
+            const FString* Sub=(const FString*)(Entry+SubOff);
+            int SubLen=Sub->NumElements;
+            if(SubLen>0 && SubLen<2048 && Sub->Data && !IsBadReadPtr(Sub->Data,size_t(SubLen)*sizeof(wchar_t))){
+                int Len=0;
+                while(Len<SubLen && Len<256 && Sub->Data[Len])++Len;
+                if(Len>0 && Len<256){
+                    std::wstring SubW(Sub->Data,size_t(Len));
+                    if(SubW.find(L'.')==std::wstring::npos)Path+=L":"+SubW;
+                }
+            }
+        }
+        Out=Path;
+        return true;
+    }
+    inline const BotSoftPartLayout& BotSoftPartLayoutFor(TArray<TSoftObjectPtr<UCustomCharacterPart>>& Arr,const UClass* PartClass)
+    {
+        static const BotSoftPartLayout Layouts[]={
+            {0x30,0x10,0x18,0x20,"ue5.1"},
+            {0x28,0x10,-1,0x18,"ue4"},
+            {0x20,0x08,0x0C,0x10,"ue5.3"},
+        };
+        static int Known=-1;
+        if(Known>=0 && Known<3)return Layouts[Known];
+        int Total=Arr.Num();
+        int Max=Arr.Max();
+        if(Total<=0 || Total>64 || Max<Total || Max>4096)return Layouts[0];
+        int LiveStride=FSoftObjectPtr::Stride();
+        if(LiveStride<0x10 || LiveStride>0x40)LiveStride=Layouts[0].Stride;
+        auto LayoutEnd=[](const BotSoftPartLayout& L)->size_t{
+            size_t End=size_t(L.PkgOff)+sizeof(FName);
+            if(L.AssetOff>=0)End=(std::max)(End,size_t(L.AssetOff)+sizeof(FName));
+            if(L.SubOff>=0)End=(std::max)(End,size_t(L.SubOff)+sizeof(FString));
+            return End;
+        };
+        auto Fits=[&](const BotSoftPartLayout& L)->bool{
+            size_t End=LayoutEnd(L);
+            // Never walk a candidate stride wider than the live element stride,
+            // and keep the whole entry inside the live array allocation.
+            if(L.Stride<=0 || L.Stride>LiveStride || End>size_t(L.Stride))return false;
+            size_t Alloc=size_t(Max)*size_t(LiveStride);
+            return size_t(Total-1)*size_t(L.Stride)+End<=Alloc;
+        };
+        const uint8* Base=(const uint8*)&Arr.Get(0,1);
+        int Best=-1,BestScore=-1;
+        for(int L=0;L<3;++L){
+            const auto& Layout=Layouts[L];
+            if(!Fits(Layout))continue;
+            int Score=0;
+            for(int I=0;I<Total;++I){
+                const uint8* Entry=Base+I*Layout.Stride;
+                if(IsBadReadPtr(Entry,LayoutEnd(Layout)))continue;
+                int32 Index=0,Serial=0;
+                memcpy(&Index,Entry,4);memcpy(&Serial,Entry+4,4);
+                if(Index>=0 && Index<TUObjectArray::Num() && Serial!=0){
+                    auto Obj=((const FWeakObjectPtr*)Entry)->Get();
+                    if(Obj && Obj->Class && (!PartClass || Obj->IsA(PartClass)))Score+=10;
+                }
+                std::wstring Path;
+                if(BotReadSoftPath(Entry,Layout.PkgOff,Layout.AssetOff,Layout.SubOff,Path) && Path.size()>=4 && Path[0]==L'/' && Path.size()<512)Score+=4;
+            }
+            if(Score>BestScore){BestScore=Score;Best=L;}
+        }
+        if(Best<0){
+            for(int L=0;L<3;++L)if(Fits(Layouts[L])){Best=L;break;}
+            if(Best<0)Best=0;
+        }
+        if(Total>=2 && BestScore>0 && Fits(Layouts[Best]))Known=Best;
+        return Layouts[Best];
+    }
+    inline int ResolveCharacterPartArray(TArray<TSoftObjectPtr<UCustomCharacterPart>>& Arr,const UObject* (&Parts)[BotMaxPartSlots],int& OutStride,bool bLog,const char* Source)
+    {
+        OutStride=0;
+        int Total=Arr.Num();if(Total<=0 || Total>64)return 0;
+        auto PartClass=FindClass("CustomCharacterPart");
+        if(!PartClass)return 0;
+        const auto& Layout=BotSoftPartLayoutFor(Arr,PartClass);
+        OutStride=Layout.Stride;
+        const uint8* Base=(const uint8*)&Arr.Get(0,1);
+        int Filled=0;
+        auto& Slots=SyndicateCharacterPartSlots();
+        for(int I=0;I<Total;++I){
+            const uint8* Entry=Base+I*Layout.Stride;
+            const UObject* Part=nullptr;
+            int32 Index=0,Serial=0;
+            memcpy(&Index,Entry,4);memcpy(&Serial,Entry+4,4);
+            if(Index>=0 && Index<TUObjectArray::Num() && Serial!=0){
+                auto Obj=((const FWeakObjectPtr*)Entry)->Get();
+                if(Obj && Obj->Class && Obj->IsA(PartClass))Part=Obj;
+            }
+            std::wstring Path;
+            bool bPath=BotReadSoftPath(Entry,Layout.PkgOff,Layout.AssetOff,Layout.SubOff,Path);
+            if(!Part && bPath && !Path.empty()){
+                Part=LoadBotAsset(Path.c_str(),PartClass);
+                if(Part && Part->Class && !Part->IsA(PartClass))Part=nullptr;
+                if(!Part){
+                    auto Colon=Path.find(L':');
+                    if(Colon!=std::wstring::npos){
+                        auto BasePath=Path.substr(0,Colon);
+                        Part=LoadBotAsset(BasePath.c_str(),PartClass);
+                        if(Part && Part->Class && !Part->IsA(PartClass))Part=nullptr;
+                    }
+                }
+            }
+            uint8 Type=255;
+            if(Part && ((const UCustomCharacterPart*)Part)->HasCharacterPartType())Type=((const UCustomCharacterPart*)Part)->CharacterPartType;
+            if(Part && Type<BotMaxPartSlots && Type<Slots.NumTypes){
+                if(!Parts[Type])++Filled;
+                Parts[Type]=Part;
+            }
+            if(bLog){
+                char Line[420];
+                snprintf(Line,sizeof(Line),"outfit: %s part[%d] layout=%s stride=%d path=%s loaded=%p type=%u\n",Source,I,Layout.Name,Layout.Stride,bPath?std::string(Path.begin(),Path.end()).c_str():"?",Part,(unsigned)Type);
+                AppendBotLog(Line);
+            }
+        }
+        return Filled;
+    }
+    // Resolve a hero's Specializations -> CharacterParts on builds that still use them.
+    inline bool ResolveHeroParts(const UFortHeroType* Hero,const UObject* (&Parts)[BotMaxPartSlots],bool bLog=false)
     {
         for(auto& P:Parts)P=nullptr;
         if(!Hero)return false;
@@ -155,7 +339,7 @@ namespace SpectraBots
         auto& Specs=Hero->Specializations;
         int SpecTotal=Specs.Num();if(SpecTotal<0 || SpecTotal>64)return false;
         int SpecStride=FSoftObjectPtr::Stride();
-        int LoadedSpecs=0,PartCount=0;
+        int LoadedSpecs=0,PartCount=0,PartStride=0;
         for(int I=0;I<SpecTotal;++I){
             auto& SoftSpec=Specs.Get(I,SpecStride);
             const UFortHeroSpecialization* Spec=(const UFortHeroSpecialization*)SoftSpec.Get();
@@ -166,49 +350,28 @@ namespace SpectraBots
             if(!Spec)continue;
             ++LoadedSpecs;
             if(!Spec->HasCharacterParts())continue;
-            auto& PartsArray=Spec->CharacterParts;
-            int PartTotal=PartsArray.Num();if(PartTotal<0 || PartTotal>64)continue;
-            int PartStride=FSoftObjectPtr::Stride();
-            for(int J=0;J<PartTotal;++J){
-                auto& SoftPart=PartsArray.Get(J,PartStride);
-                const UCustomCharacterPart* Part=(const UCustomCharacterPart*)SoftPart.Get();
-                if(!Part){
-                    auto Path=SoftPart.GetPathString();
-                    if(!Path.empty())Part=(const UCustomCharacterPart*)LoadBotAsset(Path.c_str(),UCustomCharacterPart::StaticClass());
-                }
-                if(!Part || !Part->HasCharacterPartType())continue;
-                uint8 Type=Part->CharacterPartType;
-                if(Type<6){Parts[Type]=Part;++PartCount;}
-            }
+            PartCount+=ResolveCharacterPartArray(Spec->CharacterParts,Parts,PartStride,false,"hero");
         }
-        if(bLog)AppendBotLog(("outfit: hero resolve specs="+std::to_string(SpecTotal)+" loadedSpecs="+std::to_string(LoadedSpecs)+" parts="+std::to_string(PartCount)+"\n").c_str());
-        return Parts[0] && Parts[1];
+        bool Complete=BotOutfitComplete(Parts);
+        if(bLog){char Line[220];snprintf(Line,sizeof(Line),"outfit: hero resolve specs=%d loadedSpecs=%d parts=%d stride=%d complete=%d\n",SpecTotal,LoadedSpecs,PartCount,PartStride,int(Complete));AppendBotLog(Line);}
+        return Complete;
     }
 
     // 24.30 outfits keep their character parts inline on the AthenaCharacterItemDefinition
     // (BaseCharacterParts) instead of through HeroDefinition->Specializations; hero types
     // on that build have no Specializations at all.
-    inline bool ResolveOutfitParts(const UAthenaCharacterItemDefinition* Outfit,const UObject* (&Parts)[6],bool bLog=false)
+    inline bool ResolveOutfitParts(const UAthenaCharacterItemDefinition* Outfit,const UObject* (&Parts)[BotMaxPartSlots],bool bLog=false)
     {
         for(auto& P:Parts)P=nullptr;
         if(!Outfit)return false;
         if(!Outfit->HasBaseCharacterParts()){if(bLog)AppendBotLog("outfit: cid has no BaseCharacterParts property\n");return false;}
-        auto& Arr=Outfit->BaseCharacterParts;
-        int Total=Arr.Num();if(Total<0 || Total>64)return false;
-        int Stride=FSoftObjectPtr::Stride(),PartCount=0;
-        for(int I=0;I<Total;++I){
-            auto& SoftPart=Arr.Get(I,Stride);
-            const UCustomCharacterPart* Part=(const UCustomCharacterPart*)SoftPart.Get();
-            if(!Part){
-                auto Path=SoftPart.GetPathString();
-                if(!Path.empty())Part=(const UCustomCharacterPart*)LoadBotAsset(Path.c_str(),UCustomCharacterPart::StaticClass());
-            }
-            if(!Part || !Part->HasCharacterPartType())continue;
-            uint8 Type=Part->CharacterPartType;
-            if(Type<6){Parts[Type]=Part;++PartCount;}
-        }
-        if(bLog){char Line[200];snprintf(Line,sizeof(Line),"outfit: cid resolve arr=%d parts=%d stride=%d\n",Total,PartCount,Stride);AppendBotLog(Line);}
-        return Parts[0] && Parts[1];
+        int Total=Outfit->BaseCharacterParts.Num();
+        if(Total<0 || Total>64)return false;
+        int Stride=0,PartCount=ResolveCharacterPartArray(Outfit->BaseCharacterParts,Parts,Stride,bLog,"cid");
+        auto& Slots=SyndicateCharacterPartSlots();
+        bool Complete=BotOutfitComplete(Parts);
+        if(bLog){char Line[240];snprintf(Line,sizeof(Line),"outfit: cid resolve arr=%d parts=%d stride=%d head=%d body=%d complete=%d\n",Total,PartCount,Stride,Slots.Head,Slots.Body,int(Complete));AppendBotLog(Line);}
+        return Complete;
     }
 
     inline void CommitBotDamageAttribute(AFortPlayerPawnAthena* Pawn,const char* Name,float Value);
@@ -412,7 +575,7 @@ namespace SpectraBots
         std::string TelemetryState;float TelemetryAge=0;int TelemetryFlips=0; // match telemetry: last logged activity
         char LastReason[48]{}; // Investigation D: which cascade branch won this frame (the "why"), shown in the Dev Console.
         std::wstring DisplayName;
-        const UObject* OutfitParts[6]{};
+        const UObject* OutfitParts[BotMaxPartSlots]{};
         const UObject* OutfitHero = nullptr;
         float FiftyPreviousBusDistance=-1.f;
         int LateGameCenterSeen=0; // FConfiguration::LateGameCenterVersion this bot's landing spot was picked for
@@ -650,7 +813,7 @@ namespace SpectraBots
     inline int Attempts = 0;
     inline int BotNumber = 0;
     inline std::mt19937 OutfitRandom{std::random_device{}()};
-    inline const UObject* SelectedParts[6]{};
+    inline const UObject* SelectedParts[BotMaxPartSlots]{};
     inline const UObject* SelectedHero = nullptr;
     inline std::wstring SelectedSkin;
     inline AActor* LastOutfitHuman = nullptr;
@@ -1963,8 +2126,8 @@ namespace SpectraBots
                     auto Outfit=BotFindObject<UAthenaCharacterItemDefinition>(Path.c_str());
                     if(!Outfit)Outfit=(UAthenaCharacterItemDefinition*)LoadBotAsset(Path.c_str(),UAthenaCharacterItemDefinition::StaticClass());
                     auto Hero=Outfit?Outfit->HeroDefinition:nullptr;
-                    const UObject* Parts[6]{};if(Hero)SyndicateHeroPartsLegacy(Hero,Parts);
-                    if(!Hero || !Parts[0] || !Parts[1]){if(WhyLogged<8){++WhyLogged;AppendBotLog(("outfit: "+std::string(Name.begin(),Name.end())+(Outfit?(Hero?" parts did not load\n":" has no hero\n"):" did not load\n")).c_str());}continue;}
+                    const UObject* Parts[BotMaxPartSlots]{};if(Hero)SyndicateHeroPartsLegacy(Hero,Parts);
+                    if(!Hero || !BotOutfitComplete(Parts)){if(WhyLogged<8){++WhyLogged;AppendBotLog(("outfit: "+std::string(Name.begin(),Name.end())+(Outfit?(Hero?" parts did not load\n":" has no hero\n"):" did not load\n")).c_str());}continue;}
                     std::copy(std::begin(Parts),std::end(Parts),SelectedParts);
                     SelectedHero=Hero;SelectedSkin=Name;
                     AppendBotLog(("outfit="+std::string(Name.begin(),Name.end())+"\n").c_str());
@@ -1980,8 +2143,8 @@ namespace SpectraBots
                     if(Name==SelectedSkin && Heroes.size()>1)continue;
                     auto Hero=(UFortHeroType*)BotFindObject<UFortHeroType>(Path.c_str());
                     if(!Hero && HeroClass)Hero=(UFortHeroType*)LoadBotAsset(Path.c_str(),HeroClass);
-                    const UObject* Parts[6]{};if(Hero)SyndicateHeroPartsLegacy(Hero,Parts);
-                    if(!Hero || !Parts[0] || !Parts[1]){if(HeroWhy<8){++HeroWhy;AppendBotLog(("outfit: hero "+std::string(Name.begin(),Name.end())+(Hero?" parts did not load\n":" did not load\n")).c_str());}continue;}
+                    const UObject* Parts[BotMaxPartSlots]{};if(Hero)SyndicateHeroPartsLegacy(Hero,Parts);
+                    if(!Hero || !BotOutfitComplete(Parts)){if(HeroWhy<8){++HeroWhy;AppendBotLog(("outfit: hero "+std::string(Name.begin(),Name.end())+(Hero?" parts did not load\n":" did not load\n")).c_str());}continue;}
                     std::copy(std::begin(Parts),std::end(Parts),SelectedParts);
                     SelectedHero=Hero;SelectedSkin=Name;
                     AppendBotLog(("outfit=hero "+std::string(Name.begin(),Name.end())+"\n").c_str());
@@ -2002,8 +2165,8 @@ namespace SpectraBots
                 if(!Outfit)Outfit=(UAthenaCharacterItemDefinition*)LoadBotAsset(Path.c_str(),UAthenaCharacterItemDefinition::StaticClass());
                 static int WhyLogged=0;auto Why=[&](const char* R){if(WhyLogged<6){++WhyLogged;AppendBotLog(("outfit: "+std::string(Name.begin(),Name.end())+" skipped ("+R+")\n").c_str());}};
                 auto Hero=Outfit?Outfit->HeroDefinition:nullptr;if(!Hero){Why(Outfit?"no hero":"not in this build");continue;}
-                const UObject* Parts[6]{};SyndicateHeroPartsLegacy(Hero,Parts);
-                if(!Parts[0] || !Parts[1]){Why("parts did not load");continue;}
+                const UObject* Parts[BotMaxPartSlots]{};SyndicateHeroPartsLegacy(Hero,Parts);
+                if(!BotOutfitComplete(Parts)){Why("parts did not load");continue;}
                 std::copy(std::begin(Parts),std::end(Parts),SelectedParts);
                 SelectedHero=Hero;SelectedSkin=Name;
                 AppendBotLog(("outfit="+std::string(Name.begin(),Name.end())+"\n").c_str());
@@ -2222,9 +2385,10 @@ namespace SpectraBots
                 auto Hero=(UFortHeroType*)BotFindObject<UFortHeroType>(HeroPath.c_str());
                 if(!Hero && HeroClass)Hero=(UFortHeroType*)LoadBotAsset(HeroPath.c_str(),HeroClass);
                 if(!Hero){if(ModernWhy++<4)AppendBotLog(("outfit: hero "+std::string(Name.begin(),Name.end())+" not found\n").c_str());continue;}
-                const UObject* Parts[6]{};
+                const UObject* Parts[BotMaxPartSlots]{};
                 if(!ResolveHeroParts(Hero,Parts,ModernWhy<2)){if(ModernWhy++<4)AppendBotLog(("outfit: hero "+std::string(Name.begin(),Name.end())+" parts did not load\n").c_str());continue;}
-                if(!Parts[3])Parts[3]=BotFindObject<UCustomCharacterPart>(L"/Game/Characters/CharacterParts/Backpacks/NoBackpack.NoBackpack");
+                auto& Slots=SyndicateCharacterPartSlots();
+                if(Slots.Backpack>=0 && Slots.Backpack<BotMaxPartSlots && !Parts[Slots.Backpack])Parts[Slots.Backpack]=BotFindObject<UCustomCharacterPart>(L"/Game/Characters/CharacterParts/Backpacks/NoBackpack.NoBackpack");
                 std::copy(std::begin(Parts),std::end(Parts),SelectedParts);
                 SelectedHero=Hero;SelectedSkin=Name;
                 AppendBotLog(("outfit=hero "+std::string(Name.begin(),Name.end())+"\n").c_str());
@@ -2239,7 +2403,7 @@ namespace SpectraBots
             if (!Outfit) Outfit = (UAthenaCharacterItemDefinition*)LoadBotAsset(Path.c_str(), UAthenaCharacterItemDefinition::StaticClass());
             if (!Outfit) { if(ModernWhy++<4)AppendBotLog(("outfit: " + std::string(Name.begin(),Name.end()) + " not found\n").c_str()); continue; }
             auto Hero = Outfit->HasHeroDefinition() ? Outfit->HeroDefinition : nullptr;
-            const UObject* Parts[6]{};
+            const UObject* Parts[BotMaxPartSlots]{};
             bool GotParts = ResolveOutfitParts(Outfit,Parts,ModernWhy<2);
             if(!GotParts && Hero)GotParts=ResolveHeroParts(Hero,Parts,ModernWhy<2);
             if(!GotParts){
@@ -2251,9 +2415,9 @@ namespace SpectraBots
                 static const wchar_t* Backpacks[]={L"BID_071_VikingFemale",L"BID_072_VikingMale",L"BID_073_DarkViking",L"BID_074_LifeguardFemale",L"BID_075_TacticalBadass",L"BID_076_Shark",L"BID_077_WeGame",L"BID_078_StreetRacerCobraFemale",L"BID_079_Penguin",L"BID_080_StreetRacerCobraMale",L"BID_081_ScubaMale",L"BID_082_ScubaFemale",L"BID_083_LifeguardMale",L"BID_084_Birthday2018",L"BID_085_ModernMilitary"};
                 auto Id=Backpacks[rand()%std::size(Backpacks)];auto Path=std::wstring(L"/Game/Athena/Items/Cosmetics/Backpacks/")+Id+L"."+Id;
                 if(auto Pack=(UAthenaCharacterPartItemDefinition*)LoadBotAsset(Path.c_str(),UAthenaCharacterPartItemDefinition::StaticClass()))
-                    for(auto& Part:Pack->CharacterParts)if(Part && Part->HasCharacterPartType() && Part->CharacterPartType<6)Parts[Part->CharacterPartType]=Part;
+                    for(auto& Part:Pack->CharacterParts)if(Part && Part->HasCharacterPartType() && Part->CharacterPartType<BotMaxPartSlots)Parts[Part->CharacterPartType]=Part;
             }
-            if (!Parts[3]) Parts[3] = BotFindObject<UCustomCharacterPart>(L"/Game/Characters/CharacterParts/Backpacks/NoBackpack.NoBackpack");
+            {auto& Slots=SyndicateCharacterPartSlots();if(Slots.Backpack>=0 && Slots.Backpack<BotMaxPartSlots && !Parts[Slots.Backpack])Parts[Slots.Backpack]=BotFindObject<UCustomCharacterPart>(L"/Game/Characters/CharacterParts/Backpacks/NoBackpack.NoBackpack");}
             std::copy(std::begin(Parts), std::end(Parts), SelectedParts);
             SelectedHero = Hero;
             SelectedSkin = Name;
@@ -2268,24 +2432,12 @@ namespace SpectraBots
 
     inline void ApplySelectedOutfit(RoamingPawn* Pawn, AFortPlayerStateAthena* State)
     {
-        if (!Pawn || !State || !SelectedParts[0] || !SelectedParts[1]) return;
-        const UObject** Parts = nullptr;
-        auto StructOff = State->GetOffset("CharacterParts", 0x100000);
-        if (StructOff != (uint32)-1)
-        {
-            auto Struct = FCustomCharacterParts::StaticStruct();
-            auto Inner = Struct ? Struct->GetOffset("Parts") : (uint32)-1;
-            if (Inner != (uint32)-1) Parts = &GetFromOffset<const UObject*[6]>(State, StructOff + Inner)[0];
-        }
-        else
-        {
-            auto Off = State->GetOffset("CharacterParts");
-            if (Off == (uint32)-1) Off = State->GetOffset("LocalCharacterParts");
-            if (Off != (uint32)-1) Parts = &GetFromOffset<const UObject*[6]>(State, Off)[0];
-        }
+        if (!Pawn || !State || !BotOutfitComplete(SelectedParts)) return;
+        int Capacity = 0;
+        const UObject** Parts = BotStateCharacterParts(State, Capacity);
         // Older builds can lack this replicated state field. The pawn's
         // ServerChoosePart path must still run in that case.
-        if (Parts) std::copy(std::begin(SelectedParts), std::end(SelectedParts), Parts);
+        if (Parts && Capacity > 0) for (int I = 0; I < Capacity; ++I) Parts[I] = SelectedParts[I];
         State->HeroType = SelectedHero;
         // 1.7.2 / 1.8.x: like the player's outfit there, the parts and ServerChoosePart alone (no rebuild from the loadout).
         if (!EarlyChapterOne()) {
@@ -2294,8 +2446,10 @@ namespace SpectraBots
                 ((void (*)(AActor*, AFortPlayerPawnAthena*))ApplyCharacterCustomization)(State, Pawn);
         }
         // Apply last: customization can restore the controller's default parts.
-        for (uint8 I = 0; I < 6; ++I)
-            if (SelectedParts[I]) Pawn->ServerChoosePart(I, SelectedParts[I]);
+        auto& Slots = SyndicateCharacterPartSlots();
+        int SlotCount = (std::min)(BotMaxPartSlots, Slots.NumTypes);
+        for (int I = 0; I < SlotCount; ++I)
+            if (SelectedParts[I]) Pawn->ServerChoosePart(uint8(I), SelectedParts[I]);
         State->ForceNetUpdate();
         Pawn->ForceNetUpdate();
     }
@@ -2439,23 +2593,16 @@ namespace SpectraBots
     inline bool BotPartsValid(AFortPlayerStateAthena* State)
     {
         if (!State) return false;
-        auto StructOff = State->GetOffset("CharacterParts", 0x100000);
-        const UObject* (*Parts)[0x6] = nullptr;
-        if (StructOff != (uint32)-1)
-        {
-            static auto InteriorOffset = FCustomCharacterParts::StaticStruct()->GetOffset("Parts");
-            if (InteriorOffset == (uint32)-1) return false;
-            auto& Ccp = GetFromOffset<FCustomCharacterParts>(State, StructOff);
-            Parts = &GetFromOffset<const UObject*[0x6]>(&Ccp, InteriorOffset);
-        }
-        else
-        {
-            auto Off = State->GetOffset("CharacterParts");
-            if (Off == (uint32)-1) Off = State->GetOffset("LocalCharacterParts");
-            if (Off == (uint32)-1) return false;
-            Parts = &GetFromOffset<const UObject*[0x6]>(State, Off);
-        }
-        return Parts && Parts[0][0] && Parts[0][1];
+        int Count = 0;
+        auto Parts = BotStateCharacterParts(State, Count);
+        auto& Slots = SyndicateCharacterPartSlots();
+        if (!Parts || Count <= 0 || Slots.Head < 0 || Slots.Head >= Count || Slots.Body < 0 || Slots.Body >= Count) return false;
+        auto Head = (const UCustomCharacterPart*)Parts[Slots.Head];
+        auto Body = (const UCustomCharacterPart*)Parts[Slots.Body];
+        if (!Head || !Body) return false;
+        if (Head->HasCharacterPartType() && Head->CharacterPartType != uint8(Slots.Head)) return false;
+        if (Body->HasCharacterPartType() && Body->CharacterPartType != uint8(Slots.Body)) return false;
+        return true;
     }
 
     inline void HealBotParts(AFortPlayerStateAthena* State)
@@ -2468,27 +2615,16 @@ namespace SpectraBots
         static auto Backpack = LoadBotAsset(L"/Game/Characters/CharacterParts/Backpacks/NoBackpack.NoBackpack", PartClass);
         if (!Head || !Body) return;
 
-        auto StructOff = State->GetOffset("CharacterParts", 0x100000);
-        if (StructOff != (uint32)-1)
-        {
-            static auto InteriorOffset = FCustomCharacterParts::StaticStruct()->GetOffset("Parts");
-            if (InteriorOffset != (uint32)-1)
-            {
-                auto& Ccp = GetFromOffset<FCustomCharacterParts>(State, StructOff);
-                auto& CharacterParts = GetFromOffset<const UObject*[0x6]>(&Ccp, InteriorOffset);
-                CharacterParts[0] = Head; CharacterParts[1] = Body; CharacterParts[3] = Backpack;
-            }
-        }
-        else
-        {
-            auto Off = State->GetOffset("CharacterParts");
-            if (Off == (uint32)-1) Off = State->GetOffset("LocalCharacterParts");
-            if (Off != (uint32)-1)
-            {
-                auto& CharacterParts = GetFromOffset<const UObject*[0x6]>(State, Off);
-                CharacterParts[0] = Head; CharacterParts[1] = Body; CharacterParts[3] = Backpack;
-            }
-        }
+        int Count = 0;
+        auto Parts = BotStateCharacterParts(State, Count);
+        if (!Parts || Count <= 0) return;
+        auto& Slots = SyndicateCharacterPartSlots();
+        auto Set = [&](int Slot, const UObject* Part) {
+            if (Slot >= 0 && Slot < Count && Slot < BotMaxPartSlots) Parts[Slot] = Part;
+        };
+        Set(Slots.Head, Head);
+        Set(Slots.Body, Body);
+        Set(Slots.Backpack, Backpack);
         State->ForceNetUpdate();
     }
 
@@ -11040,45 +11176,21 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         // CharacterParts the client has nothing to render the pawn from and
         // the bot appears invisible with only its pickaxe floating.
         {
-            static auto PartsStructOffset = State->GetOffset("CharacterParts", 0x100000);
-
-            if (PartsStructOffset == (uint32)-1)
+            int PartCount = 0;
+            auto CharacterParts = BotStateCharacterParts(State, PartCount);
+            if (CharacterParts)
             {
-                static auto PartsArrayOffset = State->GetOffset("CharacterParts");
-                if (PartsArrayOffset == (uint32)-1)
-                    PartsArrayOffset = State->GetOffset("LocalCharacterParts");
-                if (PartsArrayOffset != (uint32)-1)
-                {
-                    auto& CharacterParts = GetFromOffset<const UObject*[0x6]>(State, PartsArrayOffset);
-
-
-                    CharacterParts[0] = Head;
-                    CharacterParts[1] = Body;
-                    CharacterParts[3] = Backpack;
-                }
-                else
-                {
-                    AppendBotLog("SpawnBot WARN: No CharacterParts offset found\n");
-                }
+                auto& Slots = SyndicateCharacterPartSlots();
+                auto SetPart = [&](int Slot, const UObject* Part) {
+                    if (Slot >= 0 && Slot < PartCount && Slot < BotMaxPartSlots) CharacterParts[Slot] = Part;
+                };
+                SetPart(Slots.Head, Head);
+                SetPart(Slots.Body, Body);
+                SetPart(Slots.Backpack, Backpack);
             }
             else
             {
-                auto& CustomCharacterParts = GetFromOffset<FCustomCharacterParts>(State, PartsStructOffset);
-                auto PartsType=FCustomCharacterParts::StaticStruct();
-                auto PartsOffset=PartsType?PartsType->GetOffset("Parts"):uint32(-1);
-                if (PartsOffset != (uint32)-1)
-                {
-                    auto& CharacterParts = GetFromOffset<const UObject*[0x6]>(&CustomCharacterParts, PartsOffset);
-
-
-                    CharacterParts[0] = Head;
-                    CharacterParts[1] = Body;
-                    CharacterParts[3] = Backpack;
-                }
-                else
-                {
-                    AppendBotLog("SpawnBot WARN: No CustomCharacterParts.Parts offset found\n");
-                }
+                AppendBotLog("SpawnBot WARN: No CharacterParts offset found\n");
             }
         }
         // An unconnected player controller does not run autonomous walking.
