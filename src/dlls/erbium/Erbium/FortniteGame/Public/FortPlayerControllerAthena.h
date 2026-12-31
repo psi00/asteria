@@ -388,6 +388,8 @@ public:
     static void ServerCheat(UObject*, FFrame&);
     DefHookOg(void, ClientOnPawnDied, AFortPlayerControllerAthena*, FFortPlayerDeathReport&);
     DefUHookOg(ServerAttemptInteract_);
+    static void ServerAttemptInteractComponent_(UObject*, FFrame&);
+    static void ServerAttemptInteractWorker(UObject*, FFrame&, void (*)(UObject*, FFrame&));
     void InternalPickup(FFortItemEntry*);
     static void ServerDropAllItems(UObject*, FFrame&);
     static void SpawnToyInstance(UObject*, FFrame&, AActor**);

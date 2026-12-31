@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <unordered_set>
 #include "../Public/FortPlayerControllerAthena.h"
 #include "../../Erbium/Public/Configuration.h"
 #include "../../Erbium/Public/Events.h"
@@ -2521,7 +2522,23 @@ void AFortPlayerControllerAthena::ServerCheat(UObject* Context, FFrame& Stack)
 }
 
 extern bool bDidntFind;
+// The interact RPC lives on FortControllerComponent_Interaction from Chapter 3 on, but older
+// classes (and the controller class itself, which still carries a ServerAttemptInteract stub)
+// also expose it. Only one of the two was hooked, chosen once at boot, so on a build where the
+// other path is the one the game uses none of the interaction handling below ran. Both entry
+// points now share this worker and each keeps its own original.
+static void (*ServerAttemptInteractComponent_OG)(UObject*, FFrame&) = nullptr;
 void AFortPlayerControllerAthena::ServerAttemptInteract_(UObject* Context, FFrame& Stack)
+{
+    ServerAttemptInteractWorker(Context, Stack, ServerAttemptInteract_OG);
+}
+
+void AFortPlayerControllerAthena::ServerAttemptInteractComponent_(UObject* Context, FFrame& Stack)
+{
+    ServerAttemptInteractWorker(Context, Stack, ServerAttemptInteractComponent_OG);
+}
+
+void AFortPlayerControllerAthena::ServerAttemptInteractWorker(UObject* Context, FFrame& Stack, void (*Original)(UObject*, FFrame&))
 {
     AActor* ReceivingActor = *(AActor**)Stack.Locals;
     /*AActor* ReceivingActor;
@@ -2541,11 +2558,27 @@ void AFortPlayerControllerAthena::ServerAttemptInteract_(UObject* Context, FFram
 
     AFortPlayerControllerAthena* PlayerController = nullptr;
 
-    static auto bIsComp = Context->IsA(FindClass("FortControllerComponent_Interaction"));
+    // Resolve the controller per call. This used to be a function-local static computed on the
+    // first interaction of the process, so one early call decided how every later call was
+    // dispatched (a component context then reached the controller cast directly, or the other
+    // way round).
+    auto bIsComp = Context->IsA(FindClass("FortControllerComponent_Interaction"));
     if (bIsComp)
         PlayerController = (AFortPlayerControllerAthena*)((UActorComponent*)Context)->GetOwner();
     else
         PlayerController = (AFortPlayerControllerAthena*)Context;
+    if (!PlayerController)
+        return;
+    // Interaction trace for the next playtest: the bot log is the only server-side record and it
+    // had nothing about what the player tried to interact with. Capped to the first distinct actor
+    // classes so it cannot flood a match.
+    if (ReceivingActor)
+    {
+        static std::unordered_set<std::string> Seen;
+        std::string Class = ReceivingActor->Class ? ReceivingActor->Class->Name.ToString().c_str() : "?";
+        if (Seen.size() < 24 && Seen.insert(Class).second)
+            printf("[Interact] %s (%s)\n", Class.c_str(), bIsComp ? "via interaction component" : "via controller");
+    }
 
     auto Pawn = (AFortPlayerPawnAthena*)PlayerController->Pawn;
 
@@ -2574,7 +2607,7 @@ void AFortPlayerControllerAthena::ServerAttemptInteract_(UObject* Context, FFram
         UFortLootPackage::SpawnLootHook(Container);
     /*else if (auto Vehicle = ReceivingActor->Cast<AFortAthenaVehicle>())
     {
-        ServerAttemptInteract_OG(Context, Stack);
+        Original(Context, Stack);
         sendStat();
 
         UFortVehicleSeatWeaponComponent* SeatWeaponComponent = nullptr;
@@ -2669,7 +2702,7 @@ void AFortPlayerControllerAthena::ServerAttemptInteract_(UObject* Context, FFram
             CollectorActor->bCurrentInteractionSuccess = false;
             CollectorActor->ControllingPlayer = nullptr;
             CollectorActor->Call(CollectorActor->GetFunction("BlueprintOnInteract"), PlayerController->MyFortPawn);
-            ServerAttemptInteract_OG(Context, Stack);
+            Original(Context, Stack);
             sendStat();
             return;
         }
@@ -2685,7 +2718,7 @@ void AFortPlayerControllerAthena::ServerAttemptInteract_(UObject* Context, FFram
                 CollectorActor->ControllingPlayer = nullptr;
                 CollectorActor->Call(CollectorActor->GetFunction("BlueprintOnInteract"), Pawn);
                 // CollectorActor->PlayVendFailFX();
-                ServerAttemptInteract_OG(Context, Stack);
+                Original(Context, Stack);
                 sendStat();
                 return;
             }
@@ -2737,7 +2770,7 @@ void AFortPlayerControllerAthena::ServerAttemptInteract_(UObject* Context, FFram
         LockDevice->OnRep_CurrentLockState();
     }
 
-    ServerAttemptInteract_OG(Context, Stack);
+    Original(Context, Stack);
     sendStat();
     // return bIsComp ? (void)callOG(((UFortControllerComponent_Interaction*)Context), Stack.GetCurrentNativeFunction(), ServerAttemptInteract, ReceivingActor, InteractComponent,
     // InteractType, OptionalObjectData, InteractionBeingAttempted, RequestID) : callOG(PlayerController, Stack.GetCurrentNativeFunction(), ServerAttemptInteract, ReceivingActor,
@@ -3642,11 +3675,18 @@ void AFortPlayerControllerAthena::PostLoadHook()
     if (FConfiguration::bEnableCheats)
         Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerCheat"), ServerCheat);
 
+    // Hook both interact entry points. The controller stub and the interaction component RPC are
+    // separate functions on 24.30, and which one the game calls depends on the build, so installing
+    // only the first one found left one of the two paths unhooked.
     auto ServerAttemptInteractPC = GetDefaultObj()->GetFunction("ServerAttemptInteract");
-    if (!ServerAttemptInteractPC)
-        Hooking::ExecHook(DefaultObjImpl("FortControllerComponent_Interaction")->GetFunction("ServerAttemptInteract"), ServerAttemptInteract_, ServerAttemptInteract_OG);
-    else
+    auto InteractComponentDefault = DefaultObjImpl("FortControllerComponent_Interaction");
+    UFunction* ServerAttemptInteractComp = InteractComponentDefault ? InteractComponentDefault->GetFunction("ServerAttemptInteract") : nullptr;
+    if (ServerAttemptInteractPC)
         Hooking::ExecHook(ServerAttemptInteractPC, ServerAttemptInteract_, ServerAttemptInteract_OG);
+    if (ServerAttemptInteractComp && ServerAttemptInteractComp != ServerAttemptInteractPC)
+        Hooking::ExecHook(ServerAttemptInteractComp, ServerAttemptInteractComponent_, ServerAttemptInteractComponent_OG);
+    if (!ServerAttemptInteractPC && !ServerAttemptInteractComp)
+        printf("ServerAttemptInteract was not found; interactions will not be tracked\n");
 
     Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerDropAllItems"), ServerDropAllItems);
 
