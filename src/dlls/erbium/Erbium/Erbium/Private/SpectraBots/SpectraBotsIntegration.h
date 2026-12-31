@@ -3204,9 +3204,20 @@ namespace SpectraBots
     }
 
 
+    // Storm circle index (1 = first circle, 0 = no circle yet). On 24.30 the game mode's
+    // SafeZonePhase is dead: HandlePostSafeZonePhaseChanged returns to the original function for
+    // 21.10 and later without touching it, so it stayed 0 for the whole match (every "circle=0"
+    // in the death lines and in the stormPhase telemetry). The circle number lives on the safe
+    // zone indicator, which is the same source the rest of the bot storm code reads. Because the
+    // late/final rotation tuning is keyed off this number, it never ran on 24.30 - bots rotated
+    // with the early-game thresholds until the wall was already on them.
     inline int MatchCircle()
     {
-        auto Mode=(AFortGameMode*)UWorld::GetWorld()->AuthorityGameMode;
+        auto World=UWorld::GetWorld();
+        if(!World)return 0;
+        auto Zone=BotStormZone((AFortGameStateAthena*)World->GameState);
+        if(Zone && Zone->HasCurrentPhase()){const int Phase=(int)Zone->CurrentPhase;if(Phase>0)return Phase;}
+        auto Mode=(AFortGameMode*)World->AuthorityGameMode;
         return Mode && Mode->HasSafeZonePhase()?(int)Mode->SafeZonePhase:0;
     }
     // Class flags of an object that may be half-constructed or being freed (SEH guarded).
@@ -10892,6 +10903,18 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         B.Target=B.SquadDestination;B.DirectionTime=5;
     }
 
+    // True while the next circle is close enough that stopping to loot cannot leave the bot on the
+    // wrong side of the wall. The zone timer alone only marks a rotation urgent once the walk has
+    // nearly run out, so bots 100 km out happily kept opening chests while the circle shrank past
+    // them - they were the twenty-odd deaths in the wall at the end of the match.
+    inline bool BotReachIsClose(Bot& B)
+    {
+        auto W=UWorld::GetWorld();auto GS=W?(AFortGameStateAthena*)W->GameState:nullptr;
+        auto Z=BotStormZone(GS);
+        if(!Z || !Z->HasNextCenter() || !Z->HasNextRadius() || !std::isfinite(Z->NextRadius) || Z->NextRadius<100)return true;
+        return FlatDistance(B.Pawn->K2_GetActorLocation(),Z->NextCenter)<Z->NextRadius*1.15;
+    }
+
     inline bool SafeBotDestination(FVector Point) {
         auto W=UWorld::GetWorld();auto GS=W?(AFortGameStateAthena*)W->GameState:nullptr;
         auto Z=BotStormZone(GS);
@@ -10989,13 +11012,22 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         const bool InStorm=(B.Pawn->HasbIsInAnyStorm() && B.Pawn->bIsInAnyStorm) || B.StormSample;
         const bool Fighting=B.Firing || (B.Enemy.Get() && B.EnemyVisible) || B.IncomingFire>0;
         if(ArenaMatch())return false; // Arena: no teleport rescues; bots must navigate out themselves.
-        if(!SyndicateBotSkill::MayRecover(B.FillOriginalTeam>=0,InStorm,Fighting,B.Season5CombatQuiet))return false;
+        // Outside a circle that is closing is as fatal as standing in the storm, but the pawn only
+        // counts as "in the storm" once the wall is already on it - and by then the bot dies before
+        // the rescue delay has passed. Twenty-plus bots used to spend the last circles walking into
+        // a wall they could not cross; treat an urgent rotation as the same storm threat.
+        const bool StormThreat=InStorm || B.ZoneUrgent;
+        if(!SyndicateBotSkill::MayRecover(B.FillOriginalTeam>=0,StormThreat,Fighting,B.Season5CombatQuiet))return false;
         B.RescueCooldown-=DT;B.RescueCheck-=DT;
         if(!B.RotatingToZone && !Emergency){B.RescueTime=0;B.RescueAnchor=B.Pawn->K2_GetActorLocation();return false;}
         auto P=B.Pawn->K2_GetActorLocation();
         if(FlatDistance(P,B.RescueAnchor)>500){B.RescueTime=0;B.RescueAnchor=P;}
         else B.RescueTime+=DT;
-        if((!Emergency && (B.RescueTime<15 || B.RescueCooldown>0)) || B.RescueCheck>0)return false;
+        // In the storm the rescue is the difference between a rotation and a death, so it needs far
+        // less patience and no 45 s cooldown: a bot that is still stuck after a rescue gets another.
+        const float Needed=InStorm?6.f:15.f;
+        const float Cooldown=InStorm?5.f:0.f;
+        if((!Emergency && (B.RescueTime<Needed || B.RescueCooldown>Cooldown)) || B.RescueCheck>0)return false;
         B.RescueCheck=3.f;
         auto Net=(UNetDriver*)UWorld::GetWorld()->NetDriver;
         auto Hidden=[&](FVector Destination) {
@@ -15788,7 +15820,9 @@ for(auto T=(const UStruct*)V->Class;T;T=T->GetSuper())Dump(T);
             const auto LootPhase=LandingTime && Bot.bLanded && !Fleeing && !Bot.ReviveTarget.Get()?UpdateLootPhase(Bot,DeltaSeconds,InStorm,Rotating,ImmediateThreat,LootFirst):SyndicateLoot::Phase::Rotate;
             const bool LootCombat=LootPhase==SyndicateLoot::Phase::Combat,LootPoi=LootPhase==SyndicateLoot::Phase::LootPoi;
             // Still looting the POI: an early (non-urgent) rotation waits until the loadout is done.
-            if(LootPoi && Rotating && !InStorm && !Bot.ZoneUrgent){Rotating=false;}
+            // Still looting the POI: an early (non-urgent) rotation waits until the loadout is done,
+            // but only while the next circle is close enough that looting cannot cost the rotation.
+            if(LootPoi && Rotating && !InStorm && !Bot.ZoneUrgent && BotReachIsClose(Bot)){Rotating=false;}
             bool Regrouping=LandingTime && !Fleeing && !(InStorm && Rotating) && !Bot.ReviveTarget.Get() && UpdateSquadRegroup(Bot) && (Bot.FillOriginalTeam>=0 || (!ImmediateThreat && !Rotating));
             if(Regrouping && Bot.FillOriginalTeam>=0 && !(Rotating && Bot.ZoneUrgent)){Rotating=false;Bot.RampPushTime=0;}
             if(InStorm && Rotating)Bot.Regrouping=false;
