@@ -3,7 +3,7 @@
 param(
     [string]$Source = "C:\Users\James\projects\asteria-bugs\src\dlls\erbium\x64\Release\Erbium.dll",
     [string]$Target = "C:\Users\James\projects\asteria\runtime\dlls\Erbium.dll",
-    [string]$Marker = "OK"
+    [string]$Marker = "BlueprintOnInteract"
 )
 $ErrorActionPreference = "Stop"
 $markerPath = Join-Path (Split-Path $Source) ("installed-" + $Marker + ".txt")

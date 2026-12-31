@@ -3909,6 +3909,35 @@ namespace SpectraBots
         return false;
     }
 
+    // Bots are created by hand and never go through GameMode::PostLogin, so their player states were
+    // never added to AGameStateBase::PlayerArray - the list every other system reads to answer "who is
+    // in this match". The bots were in the squad roster (GameMemberInfoArray) but not players, which is
+    // why match accolades called the human the first player to do anything and why the bounty board had
+    // nobody to target.
+    inline TArray<AFortPlayerStateAthena*>* BotPlayerArray()
+    {
+        auto World=UWorld::GetWorld();auto GS=World?World->GameState:nullptr;
+        if(!GS)return nullptr;
+        auto Off=GS->GetOffset("PlayerArray");
+        if(Off==uint32(-1))return nullptr;
+        return &GetFromOffset<TArray<AFortPlayerStateAthena*>>(GS,Off);
+    }
+    inline void SetBotInPlayerArray(AFortPlayerStateAthena* State,bool Present)
+    {
+        auto Arr=BotPlayerArray();
+        if(!Arr || !State)return;
+        for(int I=0;I<Arr->Num();++I){
+            if((*Arr)[I]!=State)continue;
+            if(!Present)Arr->Remove(I);
+            return;
+        }
+        if(!Present)return;
+        Arr->Add(State);
+        auto World=UWorld::GetWorld();auto GS=World?(AFortGameStateAthena*)World->GameState:nullptr;
+        if(GS)GS->ForceNetUpdate();
+        if(Arr->Num()==1){char L[160];snprintf(L,sizeof(L),"roster: first bot player state registered in the game state player array\n");AppendBotLog(L);}
+    }
+
     inline void RemoveFailedBusBot(Bot& B)
     {
         if(B.Eliminated)return;
@@ -3919,6 +3948,7 @@ namespace SpectraBots
         auto Mode=(AFortGameMode*)UWorld::GetWorld()->AuthorityGameMode;
         auto GS=Mode?(AFortGameStateAthena*)Mode->GameState:nullptr;
         if(Mode)for(int I=Mode->AlivePlayers.Num()-1;I>=0;--I)if(Mode->AlivePlayers[I]==B.Controller)Mode->AlivePlayers.Remove(I);
+        SetBotInPlayerArray(B.State, false);
         if(GS){GS->PlayersLeft=Mode->AlivePlayers.Num();GS->OnRep_PlayersLeft();GS->ForceNetUpdate();}
         AppendBotLog("bus failsafe: removed bot that failed departure/landing; roster corrected\n");
     }
@@ -8301,6 +8331,7 @@ namespace SpectraBots
         bool Removed = false;
         for (int I = Mode->AlivePlayers.Num() - 1; I >= 0; --I)
             if (Mode->AlivePlayers[I] == B.Controller) { Mode->AlivePlayers.Remove(I); Removed = true; }
+        SetBotInPlayerArray(B.State, false);
         if (Removed || GS->PlayersLeft != Mode->AlivePlayers.Num()) { GS->PlayersLeft=Mode->AlivePlayers.Num(); GS->OnRep_PlayersLeft(); GS->ForceNetUpdate(); }
         if(SyndicateTelemetry::Active()){
             SyndicateTelemetry::Fields F;F.Obj("victim",TelemetryActor(Victim));
@@ -11814,6 +11845,9 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
 
             free(Member);
         }
+        // Same registration a real player gets in PostLogin: without it the bot is not a player
+        // to the rest of the game (bounty targets, accolades, per-player quest scanning).
+        SetBotInPlayerArray(State, true);
 
         if (State->AbilitySystemComponent)
             for (auto& AbilitySet : AFortGameMode::AbilitySets)
