@@ -7946,6 +7946,7 @@ namespace SpectraBots
             Comp->ProcessEvent(Fn,Data.data());
             PC->ForceNetUpdate();
         }
+    }
 
     // The elimination feed on 24.30 may also be driven by a per-controller component that the
     // game feature creates for connected players (the earlier attempt asked the controller for
