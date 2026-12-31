@@ -815,6 +815,8 @@ void FlushNetDormancy(AActor* Actor)
 
 void UNetDriver::PostLoadHook()
 {
+    extern void (*SyndicateDiagnosticLog)(const char*);
+    SyndicateDiagnosticLog = [](const char* Text) { SpectraBots::AppendBotLog(Text); };
     if (VersionInfo.EngineVersion == 4.16)
     {
         NetworkObjectListOffset = 0x3f8;

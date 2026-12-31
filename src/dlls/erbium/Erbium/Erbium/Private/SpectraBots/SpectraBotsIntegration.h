@@ -7878,6 +7878,9 @@ namespace SpectraBots
         Victim->ForceNetUpdate();
     }
 
+    inline void PublishKillFeed(AFortPlayerStateAthena* Victim,AFortPlayerStateAthena* Killer,
+                                AFortPlayerPawnAthena* KillerPawn,AActor* Causer,bool bDBNO,
+                                int CauseValue,FVector Where,float Distance);
     inline void PublishKnockFeed(AFortPlayerStateAthena* Victim,AFortPlayerPawnAthena* VictimPawn,AFortPlayerStateAthena* Killer,AFortPlayerPawnAthena* KillerPawn,AActor* Causer,int CauseOverride=-1)
     {
         if(!Victim || !Victim->HasDeathInfo())return;
@@ -7903,6 +7906,8 @@ namespace SpectraBots
         // stayed empty. Push the state again after publishing.
         PublishVictimState(Victim);
         LogKillFeed("knock",Victim,Killer,Cause,Value);
+        PublishKillFeed(Victim,Killer,KillerPawn,Causer,true,Value<0?0:Value,VictimPawn?VictimPawn->K2_GetActorLocation():FVector{},
+                        (VictimPawn&&KillerPawn)?VictimPawn->GetDistanceTo(KillerPawn):0.f);
     }
 
     // 24.30 routes the bottom-left elimination feed through the per-controller
@@ -7965,6 +7970,118 @@ namespace SpectraBots
     // that class by name and got null on the live host, so it never queued anything). Report
     // once per match whether such an instance exists at all, so a playtest can tell "the feed
     // is DeathInfo-driven" apart from "the feed component is there but we are not queueing".
+    // ---- kill feed on 24.30 -------------------------------------------------------------
+    // The bottom-left feed is not driven by the victim's replicated DeathInfo on this build:
+    // publishing DeathInfo (even with the state force-flushed) shows nothing. The binary has a
+    // server-side feed component and a per-controller RPC for it:
+    //   FortGameStateComponent_KillFeedExtension :: AddKillFeedEntry / AddKillFeedMessage
+    //   AFortPlayerController :: ClientKillFeedMessage
+    // The controller does not own a FortControllerComponent_EliminationFeed instance on 24.30
+    // (that lookup always returned null), but the game state does own the extension. Call them
+    // in that order with the parameters matched by name, and log each signature once so the
+    // exact fields are on record in the bot log.
+    inline std::string KillFeedParamNames(const SDK::UFunction::ParamsNamed& Params)
+    {
+        std::string Names;
+        for(auto& P:Params.NameOffsetMap){
+            if(!Names.empty())Names+=",";
+            Names+=P.Name;Names+=":";Names+=std::to_string(P.ElementSize);
+        }
+        return Names;
+    }
+    inline bool GuardedProcessEvent(UObject* Obj,UFunction* Fn,void* Data)
+    {
+        __try{Obj->ProcessEvent(Fn,Data);return true;}
+        __except(EXCEPTION_EXECUTE_HANDLER){return false;}
+    }
+    inline bool CallKillFeedFunction(UObject* Obj,UFunction* Fn,const char* What,
+                                     AFortPlayerStateAthena* Victim,AFortPlayerStateAthena* Killer,
+                                     AFortPlayerPawnAthena* VictimPawn,AFortPlayerPawnAthena* KillerPawn,
+                                     AActor* Causer,bool bDBNO,int CauseValue,FVector Where,float Distance)
+    {
+        if(!Obj || !Fn)return false;
+        auto Params=Fn->GetParamsNamed();
+        if(Params.Size==0 || Params.Size>4096)return false;
+        std::vector<uint8> Data(Params.Size,0);
+        int Filled=0;
+        for(auto& P:Params.NameOffsetMap){
+            if(!(P.PropertyFlags&0x80) || (P.PropertyFlags&0x400))continue; // parameters, not the return value
+            if(P.Offset+P.ElementSize>Data.size())continue;
+            std::string N(P.Name.c_str());
+            for(auto& Ch:N)Ch=(char)std::tolower((unsigned char)Ch);
+            uint8* D=Data.data()+P.Offset;
+            auto PutPtr=[&](void* Ptr){if(P.ElementSize==sizeof(void*)){memcpy(D,&Ptr,sizeof(void*));++Filled;}};
+            if(P.ElementSize==sizeof(void*)){
+                if(N.find("victim")!=std::string::npos){
+                    if(N.find("pawn")!=std::string::npos || N.find("char")!=std::string::npos)PutPtr(VictimPawn);
+                    else PutPtr(Victim);
+                } else if(N.find("killer")!=std::string::npos || N.find("downer")!=std::string::npos || N.find("finisher")!=std::string::npos){
+                    if(N.find("pawn")!=std::string::npos || N.find("char")!=std::string::npos)PutPtr(KillerPawn);
+                    else PutPtr(Killer);
+                } else if(N.find("causer")!=std::string::npos || N.find("weapon")!=std::string::npos || N.find("instigator")!=std::string::npos){
+                    PutPtr(Causer);
+                } else if(N.find("device")!=std::string::npos || N.find("feed")!=std::string::npos){
+                    PutPtr(nullptr);
+                }
+                continue;
+            }
+            if(P.ElementSize==sizeof(uint8) && (N.find("cause")!=std::string::npos)){
+                D[0]=uint8((std::max)(0,CauseValue));++Filled;
+            } else if(P.ElementSize==sizeof(uint8) && (N.find("dbno")!=std::string::npos || N.find("knock")!=std::string::npos)){
+                D[0]=bDBNO?1:0;++Filled;
+            } else if(N.find("location")!=std::string::npos || N.find("position")!=std::string::npos){
+                if(P.ElementSize==0x18){double V[3]{Where.X,Where.Y,Where.Z};memcpy(D,V,sizeof(V));++Filled;}
+                else if(P.ElementSize==0xC){float V[3]{float(Where.X),float(Where.Y),float(Where.Z)};memcpy(D,V,sizeof(V));++Filled;}
+            } else if(P.ElementSize==sizeof(float) && N.find("distance")!=std::string::npos){
+                memcpy(D,&Distance,sizeof(float));++Filled;
+            }
+        }
+        static std::unordered_set<std::string> Logged;
+        if(Logged.insert(What).second){
+            char L[420];snprintf(L,sizeof(L),"killfeed: %s params size=%u [%s] filled=%d\n",What,unsigned(Params.Size),KillFeedParamNames(Params).c_str(),Filled);AppendBotLog(L);
+        }
+        if(Filled==0)return false;
+        if(!GuardedProcessEvent(Obj,Fn,Data.data())){
+            char L[200];snprintf(L,sizeof(L),"killfeed: %s raised; feed not published\n",What);AppendBotLog(L);return false;}
+        return true;
+    }
+    inline void PublishKillFeed(AFortPlayerStateAthena* Victim,AFortPlayerStateAthena* Killer,
+                                AFortPlayerPawnAthena* KillerPawn,AActor* Causer,bool bDBNO,
+                                int CauseValue,FVector Where,float Distance)
+    {
+        if(!Victim)return;
+        auto World=UWorld::GetWorld();
+        auto GS=World?(AFortGameStateAthena*)World->GameState:nullptr;
+        static UObject* Extension=nullptr;static bool Looked=false;
+        static UFunction* AddEntry=nullptr;static UFunction* AddMessage=nullptr;
+        if(!Looked){
+            Looked=true;
+            if(auto Class=FindClass("FortGameStateComponent_KillFeedExtension")){
+                Extension=GS?GS->GetComponentByClass((const UClass*)Class):nullptr;
+                if(Extension){
+                    AddEntry=Extension->GetFunction("AddKillFeedEntry");
+                    AddMessage=Extension->GetFunction("AddKillFeedMessage");
+                }
+                char L[200];snprintf(L,sizeof(L),"killfeed: game state feed extension=%p entry=%d message=%d\n",(void*)Extension,AddEntry?1:0,AddMessage?1:0);AppendBotLog(L);
+            }
+        }
+        AFortPlayerPawnAthena* VictimPawn=nullptr;
+        if(Victim)if(auto PC=Victim->HasOwner()?(AFortPlayerControllerAthena*)Victim->Owner:nullptr)VictimPawn=PC->MyFortPawn;
+        if(Extension && AddEntry && CallKillFeedFunction(Extension,AddEntry,"AddKillFeedEntry",Victim,Killer,VictimPawn,KillerPawn,Causer,bDBNO,CauseValue,Where,Distance))return;
+        if(Extension && AddMessage && CallKillFeedFunction(Extension,AddMessage,"AddKillFeedMessage",Victim,Killer,VictimPawn,KillerPawn,Causer,bDBNO,CauseValue,Where,Distance))return;
+        auto Net=World?(UNetDriver*)World->NetDriver:nullptr;
+        if(!Net)return;
+        for(auto Conn:Net->ClientConnections){
+            auto PC=Conn?(AFortPlayerControllerAthena*)Conn->PlayerController:nullptr;
+            auto PS=PC?(AFortPlayerStateAthena*)PC->PlayerState:nullptr;
+            if(!PC || !PS)continue;
+            if(PS->HasbIsABot() && PS->bIsABot)continue;
+            auto Fn=PC->GetFunction("ClientKillFeedMessage");
+            if(!Fn)continue;
+            if(CallKillFeedFunction(PC,Fn,"ClientKillFeedMessage",Victim,Killer,VictimPawn,KillerPawn,Causer,bDBNO,CauseValue,Where,Distance))PC->ForceNetUpdate();
+        }
+    }
+
     inline void ReportEliminationFeed(AFortPlayerStateAthena* Victim)
     {
         static bool Reported=false;
@@ -8058,6 +8175,8 @@ namespace SpectraBots
             if (FDeathInfo::HasbInitialized()) Info.bInitialized = true;
             Victim->OnRep_DeathInfo();
             LogKillFeed("elimination",Victim,Killer,Cause,Value);
+            PublishKillFeed(Victim,Killer,KillerPawn,Causer,false,Value<0?0:Value,B.Pawn?B.Pawn->K2_GetActorLocation():FVector{},
+                            (B.Pawn&&KillerPawn)?B.Pawn->GetDistanceTo(KillerPawn):0.f);
             // Publish after the state was flushed, not before: the flush at the top of the function
             // ran while DeathInfo still held the knock/old values, so nothing about the elimination
             // reached a client and the feed stayed empty for every bot death, including yours.

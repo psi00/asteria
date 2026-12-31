@@ -2562,6 +2562,14 @@ void AFortPlayerControllerAthena::ServerCheat(UObject* Context, FFrame& Stack)
 }
 
 extern bool bDidntFind;
+// The launcher does not capture the host's stdout (its log files are empty), so a printf
+// diagnostic is invisible. NetDriver.cpp points this at the bot log once the bot stack is up.
+void (*SyndicateDiagnosticLog)(const char*) = nullptr;
+static void DiagnosticLog(const char* Text)
+{
+    if (SyndicateDiagnosticLog) SyndicateDiagnosticLog(Text);
+    else printf("%s", Text);
+}
 // The interact RPC lives on FortControllerComponent_Interaction from Chapter 3 on, but older
 // classes (and the controller class itself, which still carries a ServerAttemptInteract stub)
 // also expose it. Only one of the two was hooked, chosen once at boot, so on a build where the
@@ -2617,7 +2625,7 @@ void AFortPlayerControllerAthena::ServerAttemptInteractWorker(UObject* Context, 
         static std::unordered_set<std::string> Seen;
         std::string Class = ReceivingActor->Class ? ReceivingActor->Class->Name.ToString().c_str() : "?";
         if (Seen.size() < 24 && Seen.insert(Class).second)
-            printf("[Interact] %s (%s)\n", Class.c_str(), bIsComp ? "via interaction component" : "via controller");
+            {char L[256];snprintf(L,sizeof(L),"[Interact] %s (%s)\n", Class.c_str(), bIsComp ? "via interaction component" : "via controller");DiagnosticLog(L);}
     }
 
     auto Pawn = (AFortPlayerPawnAthena*)PlayerController->Pawn;
