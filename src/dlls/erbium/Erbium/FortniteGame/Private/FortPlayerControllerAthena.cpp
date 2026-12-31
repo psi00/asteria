@@ -955,6 +955,10 @@ void AFortPlayerControllerAthena::ServerPlayEmoteItem_(UObject* Context, FFrame&
 
     if (!PlayerController || !PlayerController->MyFortPawn || !Asset)
         return;
+    if (!PlayerController->PlayerState || !PlayerController->Pawn)
+        return;
+    if (PlayerController->MyFortPawn->bActorIsBeingDestroyed)
+        return;
 
     auto AbilitySystemComponent = ((AFortPlayerStateAthena*)PlayerController->PlayerState)->AbilitySystemComponent;
 
@@ -1085,6 +1089,32 @@ uint64 RemoveFromAlivePlayers_ = 0;
 extern bool HandleSyndicateBotDeathReport(AFortPlayerControllerAthena*, FFortPlayerDeathReport&);
 extern bool IsSyndicateFinalElimination(AFortPlayerPawnAthena*);
 extern bool RemoveSyndicateHumanFromBotMatch(AFortPlayerControllerAthena*);
+// The 24.30 native ClientOnPawnDied can be entered with a misaligned stack (the
+// engine's RPC thunk). Our hook saves XMM registers with movaps at rsp-0x48, which
+// faults with #GP when RSP is not 8 mod 16 at entry. Route the detour through a
+// tiny thunk that aligns the stack before calling the C++ hook.
+static void* MakeStackAlignedDetour(void* Target)
+{
+    auto Stub = (uint8_t*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!Stub)
+        return nullptr;
+    size_t P = 0;
+    auto Put = [&](uint8_t B) { Stub[P++] = B; };
+    // push rbp; mov rbp,rsp; and rsp,-16; sub rsp,0x20
+    Put(0x55); Put(0x48); Put(0x89); Put(0xE5);
+    Put(0x48); Put(0x83); Put(0xE4); Put(0xF0);
+    Put(0x48); Put(0x83); Put(0xEC); Put(0x20);
+    // mov rax, imm64; call rax
+    Put(0x48); Put(0xB8);
+    uint64_t Addr = (uint64_t)Target;
+    memcpy(Stub + P, &Addr, sizeof(Addr)); P += sizeof(Addr);
+    Put(0xFF); Put(0xD0);
+    // mov rsp,rbp; pop rbp; ret
+    Put(0x48); Put(0x89); Put(0xEC); Put(0x5D); Put(0xC3);
+    FlushInstructionCache(GetCurrentProcess(), Stub, P);
+    return Stub;
+}
+
 void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* PlayerController, FFortPlayerDeathReport& DeathReport)
 {
     if (HandleSyndicateBotDeathReport(PlayerController, DeathReport))
@@ -1115,8 +1145,8 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
         }
     }
 
-    auto KillerPlayerState = (AFortPlayerStateAthena*)DeathReport.KillerPlayerState;
-    auto KillerPawn = (AFortPlayerPawnAthena*)DeathReport.KillerPawn;
+    auto KillerPlayerState = DeathReport.ResolveKillerState();
+    auto KillerPawn = DeathReport.ResolveKillerPawn();
     auto KillerPlayerController = KillerPlayerState ? (AFortPlayerControllerAthena*)KillerPlayerState->Owner : nullptr;
 
     if (VersionInfo.FortniteVersion > 1.8 || VersionInfo.EngineVersion >= 4.19)
@@ -1132,11 +1162,20 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
                 PlayerState->DeathInfo.Killer = KillerPlayerState;
             if (FDeathInfo::HasDeathLocation())
                 PlayerState->DeathInfo.DeathLocation = PlayerState->HasPawnDeathLocation() ? PlayerState->PawnDeathLocation : (PlayerController->Pawn ? PlayerController->Pawn->K2_GetActorLocation() : FVector());
+            // 24.30 removed Tags from FFortPlayerDeathReport: use an empty tag
+            // container instead of reading the missing property (offset -1 used to
+            // hand ToDeathCause a Data=-1 container and crash the host).
+            FGameplayTagContainer EmptyDeathTags{};
+            bool HasReportTags = FFortPlayerDeathReport::HasTags();
+            FGameplayTagContainer& DeathTags = HasReportTags ? DeathReport.Tags : EmptyDeathTags;
             if (FDeathInfo::HasDeathTags())
-                PlayerState->DeathInfo.DeathTags = VersionInfo.FortniteVersion >= 11 ? DeathReport.Tags : (PlayerController->Pawn ? *(FGameplayTagContainer*)(__int64(&PlayerController->Pawn->MoveSoundStimulusBroadcastInterval) + 0x10) : FGameplayTagContainer());
+                PlayerState->DeathInfo.DeathTags = VersionInfo.FortniteVersion >= 11 ? DeathTags : (PlayerController->Pawn ? *(FGameplayTagContainer*)(__int64(&PlayerController->Pawn->MoveSoundStimulusBroadcastInterval) + 0x10) : FGameplayTagContainer());
             if (FDeathInfo::HasDeathClassSlot())
                 PlayerState->DeathInfo.DeathClassSlot = -1;
-            PlayerState->DeathInfo.DeathCause = ToDeathCause(PlayerController->Pawn, DeathReport.Tags, PlayerState->DeathInfo.bDBNO);
+            uint8 DeathCause = HasReportTags ? ToDeathCause(PlayerController->Pawn, DeathTags, PlayerState->DeathInfo.bDBNO) : 0;
+            if (!HasReportTags && !KillerPawn && PlayerController->MyFortPawn && PlayerController->MyFortPawn->HasLastFallDistance() && PlayerController->MyFortPawn->LastFallDistance > 0.f)
+                DeathCause = 1; // EDeathCause::FallDamage
+            PlayerState->DeathInfo.DeathCause = DeathCause;
             // PlayerState->DeathInfo.Downer = KillerPlayerState;
             if (FDeathInfo::HasFinisherOrDowner())
                 PlayerState->DeathInfo.FinisherOrDowner = KillerPlayerState ? KillerPlayerState : PlayerState;
@@ -1247,10 +1286,11 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
             PlayerState->OnRep_Place();
 
             AFortWeapon* DamageCauser = nullptr;
+            auto DamageCauserActor = DeathReport.ResolveDamageCauser();
             static auto ProjectileBaseClass = FindClass("FortProjectileBase");
-            if (ProjectileBaseClass && DeathReport.DamageCauser && DeathReport.DamageCauser->IsA(ProjectileBaseClass))
+            if (ProjectileBaseClass && DamageCauserActor && DamageCauserActor->IsA(ProjectileBaseClass))
             {
-                auto Owner = DeathReport.DamageCauser->Owner;
+                auto Owner = DamageCauserActor->Owner;
 
                 if (Owner && Owner->Cast<AFortWeapon>())
                     DamageCauser = (AFortWeapon*)Owner;
@@ -1259,7 +1299,7 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
                 else if (auto Pawn = Owner ? Owner->Cast<AFortPlayerPawnAthena>() : nullptr)
                     DamageCauser = (AFortWeapon*)Pawn->CurrentWeapon;
             }
-            else if (auto Weapon = DeathReport.DamageCauser ? DeathReport.DamageCauser->Cast<AFortWeapon>() : nullptr)
+            else if (auto Weapon = DamageCauserActor ? DamageCauserActor->Cast<AFortWeapon>() : nullptr)
                 DamageCauser = Weapon;
             if (!RemoveSyndicateHumanFromBotMatch(PlayerController) && RemoveFromAlivePlayers_)
             {
@@ -3630,11 +3670,26 @@ void AFortPlayerControllerAthena::PostLoadHook()
     Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerPlayEmoteItem"), ServerPlayEmoteItem_);
     Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerPlaySprayItem"), ServerPlayEmoteItem_);
 
-    auto ClientOnPawnDiedAddr =
-        FindFunctionCall(L"ClientOnPawnDied", VersionInfo.EngineVersion == 4.16
-                                                  ? std::vector<uint8_t>{ 0x48, 0x89, 0x54 }
-                                                  : (VersionInfo.FortniteVersion >= 24 && VersionInfo.FortniteVersion < 25 ? std::vector<uint8_t>{ 0x48, 0x8B, 0xC4 } : std::vector<uint8_t>{ 0x48, 0x89, 0x5C }));
-    Hooking::Hook(ClientOnPawnDiedAddr, ClientOnPawnDied, ClientOnPawnDiedOG);
+    std::vector<uint8_t> ClientOnPawnDiedPrologue;
+    if (VersionInfo.EngineVersion == 4.16)
+        ClientOnPawnDiedPrologue = { 0x48, 0x89, 0x54 };
+    else if (VersionInfo.FortniteVersion >= 24.30 && VersionInfo.FortniteVersion < 25)
+        // 24.30's function starts with mov [rsp+8],rbx; mov [rsp+0x10],rsi.
+        // Without a matching prologue FindFunctionCall returns the FName reference
+        // itself, hooking mid-instruction so rdx is not the death report and the
+        // crash handler reads a garbage tag container.
+        ClientOnPawnDiedPrologue = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10 };
+    else if (VersionInfo.FortniteVersion >= 24 && VersionInfo.FortniteVersion < 25)
+        ClientOnPawnDiedPrologue = { 0x48, 0x8B, 0xC4 };
+    else
+        ClientOnPawnDiedPrologue = { 0x48, 0x89, 0x5C };
+    auto ClientOnPawnDiedAddr = FindFunctionCall(L"ClientOnPawnDied", ClientOnPawnDiedPrologue);
+    if (ClientOnPawnDiedAddr && memcmp((void*)ClientOnPawnDiedAddr, ClientOnPawnDiedPrologue.data(), ClientOnPawnDiedPrologue.size()) != 0)
+        ClientOnPawnDiedAddr = 0;
+    void* ClientOnPawnDiedDetour = MakeStackAlignedDetour((void*)&AFortPlayerControllerAthena::ClientOnPawnDied);
+    if (!ClientOnPawnDiedDetour)
+        ClientOnPawnDiedDetour = (void*)&AFortPlayerControllerAthena::ClientOnPawnDied;
+    Hooking::Hook(ClientOnPawnDiedAddr, ClientOnPawnDiedDetour, ClientOnPawnDiedOG);
 
     if (VersionInfo.FortniteVersion >= 16)
         Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerClientIsReadyToRespawn"), ServerClientIsReadyToRespawn);

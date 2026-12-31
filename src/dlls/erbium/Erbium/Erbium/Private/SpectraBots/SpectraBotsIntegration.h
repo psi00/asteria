@@ -7819,37 +7819,40 @@ namespace SpectraBots
     inline bool HandleDeathReport(AFortPlayerControllerAthena* PC, FFortPlayerDeathReport& Report)
     {
         if (ActiveShotBot && PC && PC->MyFortPawn == ActiveShotVictim) {
-            Report.KillerPlayerState = ActiveShotBot->State;
-            Report.KillerPawn = ActiveShotBot->Pawn;
-            Report.DamageCauser = ActiveShotBot->Pawn->CurrentWeapon;
+            // 24.30 removed KillerPlayerState/Tags/DamageCauser from the report
+            // struct; only write properties this build actually has.
+            if (Report.HasKillerPlayerState()) Report.KillerPlayerState = ActiveShotBot->State;
+            if (Report.HasKillerPawn()) Report.KillerPawn = ActiveShotBot->Pawn;
+            if (Report.HasDamageCauser()) Report.DamageCauser = ActiveShotBot->Pawn ? ActiveShotBot->Pawn->CurrentWeapon : nullptr;
             // Native ForceKill may report death before it finishes setting DBNO.
             if(ActiveShotKnocks)return true;
         }
+        auto KillerState = Report.ResolveKillerState();
+        auto KillerPawn = Report.ResolveKillerPawn();
         for (auto& B : Bots) if (B.Controller == PC) {
             // OnDeathServer can call this before it has completed native death.
             // Keep attribution, but let that event (or the dead-pawn tick fallback)
             // finalize the roster and score exactly once after the native effects.
-            if (Report.KillerPlayerState) {
-                B.DeathKiller=Report.KillerPlayerState;
-                B.DeathKillerPawn=Report.KillerPawn;
+            if (KillerState) {
+                B.DeathKiller=KillerState;
+                B.DeathKillerPawn=KillerPawn;
             }
             return true;
         }
         if(PC && PC->PlayerState && SyndicateTelemetry::Active()){
             // A human was knocked or eliminated (bots are logged in FinishElimination).
-            auto Victim=(AFortPlayerStateAthena*)PC->PlayerState;auto Killer=(AFortPlayerStateAthena*)Report.KillerPlayerState;
+            auto Victim=(AFortPlayerStateAthena*)PC->PlayerState;auto Killer=KillerState;
             bool Down=PC->MyFortPawn && PC->MyFortPawn->IsDBNO();
             SyndicateTelemetry::Fields F;F.Obj("victim",TelemetryActor(Victim));
             if(Killer && Killer!=Victim){F.Obj("killer",TelemetryActor(Killer));int K=BotIndexOf(Killer);if(K>=0)F.Str("killerState",Bots[K].TelemetryState);}else F.Null("killer");
             F.Str("cause",Killer && Killer!=Victim?"weapon":"other");
-            auto KillerPawn=(AFortPlayerPawnAthena*)Report.KillerPawn;
             if(auto Weapon=KillerPawn && !KillerPawn->bActorIsBeingDestroyed?KillerPawn->CurrentWeapon:nullptr){auto W=(AFortWeapon*)Weapon;F.Str("weapon",W->WeaponData?W->WeaponData->Name.ToString().c_str():Weapon->Class->Name.ToString().c_str());}
             if(auto Pawn=PC->MyFortPawn){auto P=Pawn->K2_GetActorLocation();F.Pos("pos",P.X,P.Y,P.Z).Str("poi",TelemetryPoi(P)).Str("grid",TelemetryGrid(P));
                 if(KillerPawn && !KillerPawn->bActorIsBeingDestroyed)F.Num("distance",FlatDistance(P,KillerPawn->K2_GetActorLocation()));}
             SyndicateTelemetry::Emit(Down?"downed":"elimination",TelemetryNow(),F);
         }
-        if(PC && PC->MyFortPawn && !PC->MyFortPawn->IsDBNO() && Report.KillerPlayerState != PC->PlayerState)
-            QueueKillCelebration(Report.KillerPlayerState);
+        if(PC && PC->MyFortPawn && !PC->MyFortPawn->IsDBNO() && KillerState != PC->PlayerState)
+            QueueKillCelebration(KillerState);
         return false;
     }
 
