@@ -2625,7 +2625,8 @@ void AFortPlayerControllerAthena::ServerAttemptInteractWorker(UObject* Context, 
         static std::unordered_set<std::string> Seen;
         std::string Class = ReceivingActor->Class ? ReceivingActor->Class->Name.ToString().c_str() : "?";
         if (Seen.size() < 24 && Seen.insert(Class).second)
-            {char L[256];snprintf(L,sizeof(L),"[Interact] %s (%s)\n", Class.c_str(), bIsComp ? "via interaction component" : "via controller");DiagnosticLog(L);}
+            {auto PS=(AFortPlayerStateAthena*)PlayerController->PlayerState;const bool Bot=PS && PS->HasbIsABot() && PS->bIsABot;
+             char L[256];snprintf(L,sizeof(L),"[Interact] %s (%s, %s)\n", Class.c_str(), bIsComp ? "via interaction component" : "via controller", Bot ? "bot" : "player");DiagnosticLog(L);}
     }
 
     auto Pawn = (AFortPlayerPawnAthena*)PlayerController->Pawn;
@@ -2820,6 +2821,39 @@ void AFortPlayerControllerAthena::ServerAttemptInteractWorker(UObject* Context, 
 
     Original(Context, Stack);
     sendStat();
+    // One-shot probe: the bounty board runs its own blueprint entry and still does nothing, because
+    // the Ch4 bounty system lives in replicated properties (PlayersGrantedBounty, PlayerBounty,
+    // OnLocalPlayerGrantedBounty). List what the player controller, the player state and the game
+    // state actually carry so the grant can be written against real fields.
+    if (ReceivingActor && ReceivingActor->Class && std::string(ReceivingActor->Class->Name.ToString().c_str()).find("BountyBoard") != std::string::npos)
+    {
+        static bool Probed = false;
+        if (!Probed)
+        {
+            Probed = true;
+            auto Dump = [](UObject* Obj, const char* What) {
+                if (!Obj || !Obj->Class) return;
+                std::string Line = std::string("bounty probe: ") + What + ":";
+                for (const UStruct* C = Obj->Class; C; C = (const UStruct*)C->GetSuper())
+                {
+                    const std::string CN = C->Name.ToString().c_str();
+                    if (C != Obj->Class && CN.size() > 1 && CN.substr(CN.size() - 2) != "_C") break;
+                    for (const UField* F = C->GetChildren(); F; F = F->GetNext())
+                    {
+                        const std::string FN = F->GetName().ToString().c_str();
+                        if (FN.find("Bounty") == std::string::npos) continue;
+                        const std::string FC = F->Class ? F->Class->Name.ToString().c_str() : "?";
+                        if (Line.size() < 700) Line += " " + FN + "(" + FC + ")";
+                    }
+                }
+                Line += "\n";
+                {char L2[800];snprintf(L2,sizeof(L2),"%s",Line.c_str());DiagnosticLog(L2);}
+            };
+            Dump(PlayerController, "controller");
+            Dump((UObject*)PlayerController->PlayerState, "playerstate");
+            if (auto W = UWorld::GetWorld()) Dump(W->GameState, "gamestate");
+        }
+    }
     // Quest props (bounty boards and friends) reach the server - the trace above shows the player's
     // request - but do nothing offline. Their blueprint logic is what starts the bounty, and the
     // native call does not run it here, so run the actor's own interaction entry as a fallback.

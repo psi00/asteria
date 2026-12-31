@@ -4980,8 +4980,11 @@ namespace SpectraBots
         if (Grid < 100 || Grid > 2048 || Height < 100 || Height > 2048) return false;
         // Measured against a native Season 4 player wall: boundary on the normal axis,
         // tile center on the tangent axis. SnapOffset is a mesh offset, not the world grid origin.
-        double OX = Ramp ? 0. : (fabs(sin(Rad))>.5?Grid*.5:0.);
-        double OY = Ramp ? 0. : (fabs(cos(Rad))>.5?Grid*.5:0.);
+        // The piece pivot is the tile centre on both axes for ramps, so their cell snaps to a half-tile
+        // grid; walls keep the boundary/tangent split measured against a native wall. With the corner
+        // grid a ramp sat exactly half a tile off every wall (seen in game 31/12).
+        double OX = Ramp ? Grid*.5 : (fabs(sin(Rad))>.5?Grid*.5:0.);
+        double OY = Ramp ? Grid*.5 : (fabs(cos(Rad))>.5?Grid*.5:0.);
         L.X = round((L.X - OX) / Grid) * Grid + OX;
         L.Y = round((L.Y - OY) / Grid) * Grid + OY;
         if(Ramp){
@@ -8108,7 +8111,7 @@ namespace SpectraBots
             auto Obj=TUObjectArray::GetObjectByIndex(I);
             if(!Obj || !Obj->Class)continue;
             if(!(SyndicateSafeCastFlags(Obj)&0x20))continue; // classes and blueprints only
-            const std::string Name=Obj->Class->Name.ToString().c_str();
+            const std::string Name=Obj->Name.ToString().c_str();
             if(Name.find("KillFeed")==std::string::npos)continue;
             ++Classes;
             const auto Class=(const UClass*)Obj;
