@@ -4869,6 +4869,45 @@ namespace SpectraBots
         return CantBuild(UWorld::GetWorld(), Class, PackBotBuildArg(Location), PackBotBuildArg(Rotation), false, Replacements, Unused) != 0;
     }
 
+    // The game snaps a spawned piece to its own grid cell, and on 24.30 the cell we compute does not
+    // always agree with it: pieces went up visibly off the grid. Rather than trusting the CDO numbers
+    // (SnapGridSize/SnapOffset are placeholders if the class does not carry them), measure what the
+    // game actually did and remember it per piece class: once the same delta is seen twice, later
+    // placements are shifted by it before the native check, so the piece lands where the grid wants.
+    struct BotBuildSnap { FVector Delta{}; int Seen=0; bool Known=false; };
+    inline std::unordered_map<std::string,BotBuildSnap>& BotBuildSnaps(){static std::unordered_map<std::string,BotBuildSnap> M;return M;}
+    inline FVector BotBuildCellFor(const UClass* Class,const FVector& Cell)
+    {
+        if(!Class)return Cell;
+        auto& Store=BotBuildSnaps();
+        auto It=Store.find(std::string(Class->Name.ToString().c_str()));
+        if(It==Store.end() || !It->second.Known)return Cell;
+        FVector Out=Cell;
+        Out.X+=It->second.Delta.X;Out.Y+=It->second.Delta.Y;Out.Z+=It->second.Delta.Z;
+        return Out;
+    }
+    inline void BotLearnBuildSnap(const UClass* Class,const FVector& Asked,const ABuildingSMActor* Piece)
+    {
+        if(!Class || !Piece || Piece->bActorIsBeingDestroyed)return;
+        auto At=Piece->K2_GetActorLocation();
+        FVector D{At.X-Asked.X,At.Y-Asked.Y,At.Z-Asked.Z};
+        const double Flat=sqrt(D.X*D.X+D.Y*D.Y);
+        if(!std::isfinite(Flat) || Flat>256. || fabs(D.Z)>256.)return; // spawned elsewhere: not a snap
+        auto Name=std::string(Class->Name.ToString().c_str());
+        auto& Store=BotBuildSnaps();
+        auto& Entry=Store[Name];
+        if(Flat<1.0 && fabs(D.Z)<1.0)return; // already exactly on the grid
+        if(Entry.Seen==0){Entry.Delta=D;Entry.Seen=1;return;}
+        const double Diff=FlatDistance(D,Entry.Delta);
+        if(Diff>8.){Entry.Delta=D;Entry.Seen=1;Entry.Known=false;return;} // inconsistent: restart
+        Entry.Delta.X=(Entry.Delta.X+D.X)*.5;Entry.Delta.Y=(Entry.Delta.Y+D.Y)*.5;Entry.Delta.Z=(Entry.Delta.Z+D.Z)*.5;
+        if(++Entry.Seen==2 && !Entry.Known){
+            Entry.Known=true;
+            char L[260];snprintf(L,sizeof(L),"build snap: %s pieces land %.0f,%.0f,%.0f from the computed cell; correcting later placements\n",
+                Name.c_str(),Entry.Delta.X,Entry.Delta.Y,Entry.Delta.Z);AppendBotLog(L);
+        }
+    }
+
     inline bool BuildCover(Bot& B, AActor* Threat, bool Ramp=false, int BoxFace=-1, const FVector* Destination=nullptr)
     {
         if(BotBuildBlocked(B))return false;
@@ -4964,6 +5003,11 @@ namespace SpectraBots
         if(Ramp)L=BotTilePivot(Cell,Offset,float(R.Yaw));
         char GridLog[200]; snprintf(GridLog, sizeof(GridLog), "cover grid=%.0f height=%.0f offset=%.0f,%.0f,%.0f place=%.0f,%.0f,%.0f\n", Grid, Height, Offset.X, Offset.Y, Offset.Z, L.X, L.Y, L.Z); (void)GridLog; // per-piece grid lines removed: they made full-match logs too large to share
         if (FlatDistance(L, P) < 100) continue;
+        L = BotBuildCellFor(WallClass, L);
+        // One line per piece class: the cell and yaw every later placement is derived from, so an
+        // off-grid report can be checked against the number the bot actually asked for.
+        {static std::unordered_set<std::string> Logged;auto Name=std::string(WallClass->Name.ToString().c_str());
+         if(Logged.insert(Name).second){char G[240];snprintf(G,sizeof(G),"build cell: %s grid=%.0f height=%.0f cell=%.0f,%.0f,%.0f yaw=%.0f\n",Name.c_str(),Grid,Height,L.X,L.Y,L.Z,R.Yaw);AppendBotLog(G);}}
         TArray<ABuildingSMActor*> Replacements; char Unused = 0;
         auto Denied = BotBuildDenied(WallClass, L, R, &Replacements, &Unused);
         bool Replace = Replacements.Num() != 0; Replacements.Free();
@@ -4981,6 +5025,7 @@ namespace SpectraBots
         if (!Wall) return false;
         Wall->InitializeKismetSpawnedBuildingActor(Wall, B.Controller, true, nullptr, false);
         UWorld::FinishSpawnActor(Wall, L, R);
+        BotLearnBuildSnap(WallClass, L, Wall);
         Wall->bPlayerPlaced=true;if(Wall->HasbCanBeDamaged())Wall->bCanBeDamaged=true; Wall->Team = B.State->TeamIndex;
         if (Wall->HasTeamIndex()) Wall->TeamIndex = B.State->TeamIndex;
         Wall->ForceNetUpdate();  ++B.WallsBuilt;++B.MaterialPieces;InvalidateBotBuildRoute(B,Ramp && BuildFightSeason());
