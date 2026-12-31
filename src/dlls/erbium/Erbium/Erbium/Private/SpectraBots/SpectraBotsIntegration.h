@@ -7829,6 +7829,61 @@ namespace SpectraBots
         LogKillFeed("knock",Victim,Killer,Cause,Value);
     }
 
+    // 24.30 routes the bottom-left elimination feed through the per-controller
+    // FortControllerComponent_EliminationFeed batch RPC. Bot deaths only update
+    // the victim's DeathInfo, so bot-vs-bot eliminations never reached the human
+    // client's feed. Queue the same native message the game queues for players.
+    inline void QueueEliminationFeed(AFortPlayerStateAthena* Victim,AFortPlayerStateAthena* Killer)
+    {
+        if(!Victim)return;
+        auto World=UWorld::GetWorld();
+        auto Net=World?(UNetDriver*)World->NetDriver:nullptr;
+        if(!Net)return;
+        auto FeedClass=FindClass("FortControllerComponent_EliminationFeed");
+        for(auto Conn:Net->ClientConnections){
+            auto PC=Conn?(AFortPlayerControllerAthena*)Conn->PlayerController:nullptr;
+            auto PS=PC?(AFortPlayerStateAthena*)PC->PlayerState:nullptr;
+            if(!PC || !PS)continue;
+            if(PS->HasbIsABot() && PS->bIsABot)continue;
+            UObject* Comp=FeedClass?PC->GetComponentByClass(FeedClass):nullptr;
+            auto Fn=Comp?Comp->GetFunction("AddMessageToQueue"):nullptr;
+            if(!Fn){
+                static int Missing=0;
+                if(Missing++<4){char L[220];snprintf(L,sizeof(L),"killfeed: feed component missing pc=%p comp=%p fn=%p class=%p\n",(void*)PC,(void*)Comp,(void*)Fn,(void*)FeedClass);AppendBotLog(L);}
+                continue;
+            }
+            auto Params=Fn->GetParamsNamed();
+            std::vector<uint8> Data(Params.Size,0);
+            bool Wrote=false;
+            int ObjectParams=0;
+            const SDK::UFunction::ParamNamed* OnlyObject=nullptr;
+            std::string Names;
+            for(auto& P:Params.NameOffsetMap){
+                if(!Names.empty())Names+=",";
+                Names+=P.Name;Names+=":";Names+=std::to_string(P.ElementSize);
+                if(P.Name=="ReturnValue" || (P.PropertyFlags&0x400) || P.Offset+P.ElementSize>Data.size() || P.ElementSize!=sizeof(void*))continue;
+                ++ObjectParams;OnlyObject=&P;
+                if(P.Name=="PlayerStateMessage"){memcpy(Data.data()+P.Offset,&Victim,sizeof(void*));Wrote=true;}
+                else if(P.Name=="EliminationFeedDevice"){void* None=nullptr;memcpy(Data.data()+P.Offset,&None,sizeof(void*));}
+            }
+            if(!Wrote){
+                // Fallback only for an unambiguous single non-device object parameter.
+                if(ObjectParams==1 && OnlyObject && OnlyObject->Name!="EliminationFeedDevice"){
+                    memcpy(Data.data()+OnlyObject->Offset,&Victim,sizeof(void*));Wrote=true;
+                }
+            }
+            if(!Wrote){
+                static int Mismatch=0;
+                if(Mismatch++<4){char L[320];snprintf(L,sizeof(L),"killfeed: unexpected feed params comp=%s size=%u names=%s\n",Comp->Class?Comp->Class->Name.ToString().c_str():"?",unsigned(Params.Size),Names.c_str());AppendBotLog(L);}
+                continue;
+            }
+            static int Logged=0;
+            if(Logged<4){++Logged;char L[360];snprintf(L,sizeof(L),"killfeed: queue feed victim=%p killer=%p comp=%s size=%u params=%s\n",(void*)Victim,(void*)Killer,Comp->Class?Comp->Class->Name.ToString().c_str():"?",unsigned(Params.Size),Names.c_str());AppendBotLog(L);}
+            Comp->ProcessEvent(Fn,Data.data());
+            PC->ForceNetUpdate();
+        }
+    }
+
     inline void FinishElimination(Bot& B, AFortPlayerStateAthena* Killer, AFortPlayerPawnAthena* KillerPawn, bool Storm=false)
     {
         if (B.Eliminated) return;
@@ -7890,6 +7945,7 @@ namespace SpectraBots
             auto Value=DeathCauseValue(Cause);
             if(Value>=0)Info.DeathCause=uint8(Value);
             if (FDeathInfo::HasKiller()) Info.Killer = Killer;
+            if (FDeathInfo::HasDowner()) Info.Downer = Killer;
             if (FDeathInfo::HasFinisherOrDowner()) Info.FinisherOrDowner = Killer ? Killer : Victim;
             if (FDeathInfo::HasDeathLocation() && B.Pawn) Info.DeathLocation = B.Pawn->K2_GetActorLocation();
             if (FDeathInfo::HasDistance() && B.Pawn && KillerPawn) Info.Distance = B.Pawn->GetDistanceTo(KillerPawn);
@@ -7897,6 +7953,7 @@ namespace SpectraBots
             if (FDeathInfo::HasbInitialized()) Info.bInitialized = true;
             Victim->OnRep_DeathInfo();
             LogKillFeed("elimination",Victim,Killer,Cause,Value);
+            if(!(Killer && HumanControllerFor(Killer)))QueueEliminationFeed(Victim,Killer);
         }
         if (Victim->HasPlace()) { Victim->Place = GS->PlayersLeft; Victim->OnRep_Place(); }
         if (Killer && Killer != Victim && Killer->TeamIndex != Victim->TeamIndex)
