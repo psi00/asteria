@@ -2820,6 +2820,19 @@ void AFortPlayerControllerAthena::ServerAttemptInteractWorker(UObject* Context, 
 
     Original(Context, Stack);
     sendStat();
+    // Quest props (bounty boards and friends) reach the server - the trace above shows the player's
+    // request - but do nothing offline. Their blueprint logic is what starts the bounty, and the
+    // native call does not run it here, so run the actor's own interaction entry as a fallback.
+    if (Pawn && ReceivingActor && ReceivingActor->Class)
+    {
+        const std::string Class = ReceivingActor->Class->Name.ToString().c_str();
+        if (Class.find("BountyBoard") != std::string::npos || Class.find("QuestProp") != std::string::npos)
+            if (auto Fn = ReceivingActor->GetFunction("BlueprintOnInteract"))
+            {
+                ReceivingActor->Call<void>(Fn, Pawn);
+                {char L[256];snprintf(L,sizeof(L),"[Interact] %s BlueprintOnInteract fallback\n", Class.c_str());DiagnosticLog(L);}
+            }
+    }
     // return bIsComp ? (void)callOG(((UFortControllerComponent_Interaction*)Context), Stack.GetCurrentNativeFunction(), ServerAttemptInteract, ReceivingActor, InteractComponent,
     // InteractType, OptionalObjectData, InteractionBeingAttempted, RequestID) : callOG(PlayerController, Stack.GetCurrentNativeFunction(), ServerAttemptInteract, ReceivingActor,
     // InteractComponent, InteractType, OptionalObjectData, InteractionBeingAttempted, RequestID);

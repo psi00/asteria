@@ -4722,6 +4722,16 @@ namespace SpectraBots
         }
         return !Hit;
     }
+    // SnapOffset is read straight out of the piece class CDO. On 24.30 some piece classes carry
+    // garbage there: a real match logged "build cell: PBWA_W1_StairW_C ... cell=-310246,144115188075554304,13952",
+    // i.e. 1.44e17 in one axis, which is why ramp pivots landed nowhere near the grid. A tile is
+    // 512 units, so anything beyond a couple of tiles is not an offset - treat it as none.
+    inline FVector BotSanitizedSnapOffset(FVector Offset)
+    {
+        if(!std::isfinite(Offset.X) || !std::isfinite(Offset.Y) || !std::isfinite(Offset.Z))return FVector{};
+        if(fabs(Offset.X)>2048. || fabs(Offset.Y)>2048. || fabs(Offset.Z)>2048.)return FVector{};
+        return Offset;
+    }
     inline FVector BotTilePivot(FVector Cell,FVector Offset,float Yaw=0.f){
         double R=Yaw*3.141592653589793/180.;
         Cell.X-=Offset.X*cos(R)-Offset.Y*sin(R);Cell.Y-=Offset.X*sin(R)+Offset.Y*cos(R);return Cell;
@@ -4734,7 +4744,7 @@ namespace SpectraBots
     }
     inline FVector ReviveGridCell(Bot& B,FVector Point){
         float Grid=512;FVector Offset{};
-        if(auto Type=BotBuildClass(B,"Floor")){auto CDO=Type->GetDefaultObj();auto O=CDO->GetOffset("SnapGridSize");if(O!=uint32(-1))Grid=GetFromOffset<float>(CDO,O);O=CDO->GetOffset("SnapOffset");if(O!=uint32(-1))memcpy(&Offset,(uint8*)CDO+O,FVector::Size());}
+        if(auto Type=BotBuildClass(B,"Floor")){auto CDO=Type->GetDefaultObj();auto O=CDO->GetOffset("SnapGridSize");if(O!=uint32(-1))Grid=GetFromOffset<float>(CDO,O);O=CDO->GetOffset("SnapOffset");if(O!=uint32(-1))memcpy(&Offset,(uint8*)CDO+O,FVector::Size());Offset=BotSanitizedSnapOffset(Offset);}
         if(Grid<100 || Grid>2048)Grid=512;
         // SnapOffset is a mesh pivot offset, not the world grid origin.
         Point.X=round(Point.X/Grid)*Grid;Point.Y=round(Point.Y/Grid)*Grid;return Point;
@@ -4966,6 +4976,7 @@ namespace SpectraBots
         if (GridOff != uint32(-1)) Grid = GetFromOffset<float>(Defaults, GridOff);
         if (HeightOff != uint32(-1)) Height = GetFromOffset<float>(Defaults, HeightOff);
         if (OffsetOff != uint32(-1)) memcpy(&Offset, (uint8*)Defaults + OffsetOff, FVector::Size());
+        Offset = BotSanitizedSnapOffset(Offset);
         if (Grid < 100 || Grid > 2048 || Height < 100 || Height > 2048) return false;
         // Measured against a native Season 4 player wall: boundary on the normal axis,
         // tile center on the tangent axis. SnapOffset is a mesh offset, not the world grid origin.
@@ -8090,6 +8101,34 @@ namespace SpectraBots
             char L[200];snprintf(L,sizeof(L),"killfeed: %s raised; feed not published\n",What);AppendBotLog(L);return false;}
         return true;
     }
+    inline void DumpKillFeedApi()
+    {
+        int Classes=0,Lines=0;
+        for(int I=0;I<TUObjectArray::Num() && Lines<120;++I){
+            auto Obj=TUObjectArray::GetObjectByIndex(I);
+            if(!Obj || !Obj->Class)continue;
+            if(!(SyndicateSafeCastFlags(Obj)&0x20))continue; // classes and blueprints only
+            const std::string Name=Obj->Class->Name.ToString().c_str();
+            if(Name.find("KillFeed")==std::string::npos)continue;
+            ++Classes;
+            const auto Class=(const UClass*)Obj;
+            std::string Fns,Refs;
+            for(const UField* F=Class->GetChildren();F;F=F->GetNext()){
+                const uint64 Flags=F->Class?F->Class->GetCastFlags():0;
+                const std::string FieldName=F->GetName().ToString().c_str();
+                if(Flags&0x80000){if(Fns.size()<320)Fns+=" "+FieldName;}
+                else if(Flags&0x20){if(Refs.size()<200)Refs+=" "+FieldName;}
+            }
+            if(Fns.empty() && Refs.empty())continue;
+            std::string Line="killfeed api: "+Name+" |";
+            Line+=Fns.empty()?" -":Fns;
+            if(!Refs.empty())Line+=" | class refs:"+Refs;
+            Line+="\n";
+            AppendBotLog(Line.c_str());++Lines;
+        }
+        char L[128];snprintf(L,sizeof(L),"killfeed api: %d kill feed classes listed\n",Classes);AppendBotLog(L);
+    }
+
     inline void PublishKillFeed(AFortPlayerStateAthena* Victim,AFortPlayerStateAthena* Killer,
                                 AFortPlayerPawnAthena* KillerPawn,AActor* Causer,bool bDBNO,
                                 int CauseValue,FVector Where,float Distance)
@@ -8109,6 +8148,10 @@ namespace SpectraBots
                 }
                 char L[200];snprintf(L,sizeof(L),"killfeed: game state feed extension=%p entry=%d message=%d\n",(void*)Extension,AddEntry?1:0,AddMessage?1:0);AppendBotLog(L);
             }
+            // The extension owns neither function and the controller has no ClientKillFeedMessage, so the
+            // real entry point is somewhere else. List the functions of every kill feed class once:
+            // reading the API beats another guess.
+            DumpKillFeedApi();
         }
         AFortPlayerPawnAthena* VictimPawn=nullptr;
         if(Victim)if(auto PC=Victim->HasOwner()?(AFortPlayerControllerAthena*)Victim->Owner:nullptr)VictimPawn=PC->MyFortPawn;
