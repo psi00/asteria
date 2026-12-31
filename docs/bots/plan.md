@@ -150,16 +150,21 @@ Goal: know what bots actually do on 24.30 after the drop fix and before adding c
 
 ## Status: the PR series
 
-Each row is one PR against the branch in the last column (stacked where noted), one logical change each.
+One logical change per PR, stacked in the order below (each PR's base is the previous one, except the docs
+PR which targets `main` directly).
 
-| # | Branch | Phase | What it adds |
+| PR | Branch | Phase | What it adds |
 |---|---|---|---|
-| 1 | `docs/bot-behaviour` | — | these three documents (base `main`) |
-| 2 | `feat/bot-metrics` | 0 | pure `BotMetrics.h` counters fed from the bot log, `bot metrics:` summary + telemetry |
-| 3 | `feat/bot-edit-plan` | 2a | pure `BotEditPlan.h` pattern catalog (window/right-hand/arch/door/reset), per-tier success and cadence, right-hand stance in the peek |
-| 4 | `feat/bot-piece-control` | 2b | pure `BotPieceControl.h`: proactive wall replace on an intact enemy wall, re-take hold, cone/floor deny, per-tier failure |
-| 5 | `feat/bot-combat-context` | 3 | pure `BotCombatContext.h`: advantage score and Heal/Defend/Even/Pressure/Finish states driving push, spray and cover decisions |
-| 6 | `feat/bot-farm-yield` | 1d | weak-point pickaxe hits by skill, per-prop material yields instead of one flat number |
+| #24 | `docs/bot-behaviour` | — | these three documents (base `main`) |
+| #25 | `feat/bot-metrics` | 0 | pure `BotMetrics.h` counters fed from the bot log, `bot metrics:` summary + telemetry |
+| #26 | `feat/bot-edit-plan` | 2a | pure `BotEditPlan.h` pattern catalog (window/right-hand/arch/reset), per-tier success and cadence, right-hand stance in every peek |
+| #27 | `feat/bot-piece-control` | 2b | pure `BotPieceControl.h`: proactive wall replace on an intact enemy wall, re-take hold, floor deny, per-tier fumble |
+| #28 | `feat/bot-combat-context` | 3 | pure `BotCombatContext.h`: advantage score and Heal/Defend/Even/Pressure/Finish states driving press, peek and cover decisions |
+| #29 | `feat/bot-farm-yield` | 1d | weak-point pickaxe hits by tier, per-prop material yields instead of one flat number |
+
+Each landed behaviour PR also adds a test under `src/dlls/erbium/Validation/` (`bot-metrics-test`,
+`bot-edit-plan-test`, `bot-piece-control-test`, `bot-combat-context-test`, `bot-farm-yield-test`), built with
+`cl /EHsc /std:c++17 /I ..\Erbium\Erbium\Private\SpectraBots <test>.cpp`.
 
 Not in this series (still open from the plan): double/triple edit chains (need movement support first),
 floor/cone edit classes on 24.30, tournament profiles (post-1.0).
