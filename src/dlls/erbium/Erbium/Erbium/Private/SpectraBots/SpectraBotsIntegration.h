@@ -3317,15 +3317,20 @@ namespace SpectraBots
     // (The global 999 -> 500 reduction came in v24.40, after this build.)
     inline int BotMaterialCap(){return ArenaFarmPriority()>0?500:999;}
     // One pickaxe hit on a map prop: same accounting everywhere (farm, blocking walls, ledge/roof swings).
-    inline void AddBotHarvestMaterial(Bot& B,ABuildingSMActor* Piece){
+    // One pickaxe hit on a map prop. The yield comes from the prop's own material and size plus the
+    // weak-point flag (BotSustain::HarvestYield), not a single flat number for every prop in the map:
+    // a big oak pays more per swing than a fence, and a hit inside the blue circle pays half again as much.
+    inline void AddBotHarvestMaterial(Bot& B,ABuildingSMActor* Piece,bool WeakPoint=false){
         if(!Piece || Piece->bPlayerPlaced)return;
         BotMetrics.Add(SyndicateMetrics::Kind::FarmSwing); // one pickaxe hit on a map prop
-        auto CN=std::string(Piece->Class->Name.ToString().c_str());int* Stack=&B.WoodBudget;
+        if(WeakPoint)BotMetrics.Add(SyndicateMetrics::Kind::WeakPoint);
+        auto CN=std::string(Piece->Class->Name.ToString().c_str());int* Stack=&B.WoodBudget;auto Kind=SyndicateSustain::Mat::Wood;
         const int Type=Piece->HasResourceType()?int(Piece->ResourceType):-1;
-        if(Type==1)Stack=&B.StoneBudget;else if(Type==2)Stack=&B.MetalBudget;else if(Type==0)Stack=&B.WoodBudget;
-        else if(CN.find("Rock")!=std::string::npos || CN.find("Stone")!=std::string::npos || CN.find("Brick")!=std::string::npos)Stack=&B.StoneBudget;
-        else if(CN.find("Metal")!=std::string::npos || CN.find("Car")!=std::string::npos)Stack=&B.MetalBudget;
-        int Gain=B.Skill>=2?8:6;if(ArenaFarmPriority()>0)Gain=(Gain*14+5)/10;
+        if(Type==1){Stack=&B.StoneBudget;Kind=SyndicateSustain::Mat::Stone;}else if(Type==2){Stack=&B.MetalBudget;Kind=SyndicateSustain::Mat::Metal;}else if(Type==0)Stack=&B.WoodBudget;
+        else if(CN.find("Rock")!=std::string::npos || CN.find("Stone")!=std::string::npos || CN.find("Brick")!=std::string::npos){Stack=&B.StoneBudget;Kind=SyndicateSustain::Mat::Stone;}
+        else if(CN.find("Metal")!=std::string::npos || CN.find("Car")!=std::string::npos){Stack=&B.MetalBudget;Kind=SyndicateSustain::Mat::Metal;}
+        int Gain=SyndicateSustain::HarvestYield(Kind,float(Piece->GetMaxHealth()),WeakPoint);
+        if(ArenaFarmPriority()>0)Gain=(Gain*14+5)/10; // Arena: boosted harvest
         *Stack=(std::min)(BotMaterialCap(),*Stack+Gain);
     }
     inline bool AllowedBotRarity(const UFortItemDefinition* Item)
@@ -10377,10 +10382,16 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         W->ForceNetUpdate();B.Firing=true;B.BurstTime=.45f;
         const bool TakeEligible=BuildFightSeason() && B.Skill>=1 && B.Enemy.Get() && Wall->bPlayerPlaced && Wall->Team!=B.State->TeamIndex && Wall->Class->Name.ToString().find("Solid")!=std::string::npos;
         auto TakeLocation=Wall->K2_GetActorLocation();auto TakeRotation=Wall->K2_GetActorRotation();
-        ReplicateBotShot(B,Wall,Point,Normal,false,false,50.f,true); // pickaxe impact sound on the wall/prop
-        DamageBotBuilding(B,Wall,50.f,W,Point,Normal);
-        // Farming: pickaxe hits on map structures give materials of that kind.
-        AddBotHarvestMaterial(B,Wall);
+        // Weak point: a skilled player aims at the blue circle, which breaks the prop faster and pays more.
+        // The bot has no crosshair, so this is the tier's chance of landing in it (BotSustain.h), not a roll
+        // the engine fakes for it: a missed weak point is an ordinary swing.
+        const bool Weak=!Wall->bPlayerPlaced && (float(rand()%1000)/1000.f)<SyndicateSustain::WeakPointChance(B.Skill);
+        const float Swing=Weak?75.f:50.f;
+        ReplicateBotShot(B,Wall,Point,Normal,false,false,Swing,true); // pickaxe impact sound on the wall/prop
+        DamageBotBuilding(B,Wall,Swing,W,Point,Normal);
+        // Farming: pickaxe hits on map structures give materials of that kind (more on a weak point).
+        AddBotHarvestMaterial(B,Wall,Weak);
+        if(Weak){static ULONGLONG NextWeakLog=0;if(GetTickCount64()>NextWeakLog){NextWeakLog=GetTickCount64()+3000;AppendBotLog("farm: weak point hit (extra materials)\n");}}
         float After=Obstacle->bActorIsBeingDestroyed?0.f:Wall->GetHealth();
         // (per-swing "wall health" lines removed to keep full-match logs small)
         if(After>=Before){B.Unbreakable.emplace_back(Obstacle);FinishHarvest(B);return false;}

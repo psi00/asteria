@@ -29,6 +29,7 @@ enum class Kind : uint8_t {
     LootStall,    // stood still next to a loot target
     LootGiveUp,   // unreachable loot target abandoned
     FarmSwing,    // harvest swing on a map prop
+    WeakPoint,    // harvest swing that landed on the weak point
     FarmDone,     // stopped farming (target reached)
     WallTakeTry,  // wall take started (break/claim attempt)
     WallTakeOk,   // own wall claimed in the enemy slot
@@ -65,6 +66,7 @@ struct Counters {
         if (Has("standing still near target")) { Add(Kind::LootStall); return; }
         if (Has("temporarily skipping unreachable target") || Has("loot: gave up")) { Add(Kind::LootGiveUp); return; }
         if (Has("farm: swing"))          { Add(Kind::FarmSwing); return; }
+        if (Has("farm: weak point"))     { Add(Kind::WeakPoint); return; }
         if (Has("farm: done"))           { Add(Kind::FarmDone); return; }
         // A wall take is only ever logged by its outcome, so both outcomes also count as one attempt.
         if (Has("wall take: placed owned wall") || Has("wall take: placed")) { Add(Kind::WallTakeOk); Add(Kind::WallTakeTry); return; }
