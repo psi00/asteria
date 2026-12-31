@@ -4847,6 +4847,28 @@ namespace SpectraBots
                 if(Current)Current->K2_DestroyActor();B.RushCone={};AppendBotLog("ramp rush: blocked under the cone, removed it\n");}
         }
     }
+    // Native placement checks (CantBuild_) take the location and rotation packed inline rather than
+    // by pointer. Up to 19.xx those are three floats (12 bytes); from 20.00 (UE5 large world
+    // coordinates) they are three doubles (24 bytes) - BuildingSMActor.cpp already branches on that,
+    // the bot build path did not and always packed 12 bytes. On 24.30 the check therefore read the
+    // low half of a double vector as garbage and refused nearly every placement: a phase of a real
+    // match logged builds ok=12 failed=6832, which is why bots never got a wall up.
+    struct BotBuildPacked { uint8 Bytes[0x18]; };
+    template<typename T> inline BotBuildPacked PackBotBuildArg(const T& Value)
+    {
+        BotBuildPacked Out{};
+        memcpy(Out.Bytes, &Value, VersionInfo.FortniteVersion >= 20.00 ? 0x18 : 0xC);
+        return Out;
+    }
+    // True when the game refuses the piece. Refuse rather than place blind if the address was not found.
+    inline bool BotBuildDenied(const UClass* Class, const FVector& Location, const FRotator& Rotation,
+                               TArray<ABuildingSMActor*>* Replacements, char* Unused)
+    {
+        if (!CantBuild_) return true;
+        auto CantBuild = (__int64(*)(UWorld*, const UClass*, BotBuildPacked, BotBuildPacked, bool, TArray<ABuildingSMActor*>*, char*))CantBuild_;
+        return CantBuild(UWorld::GetWorld(), Class, PackBotBuildArg(Location), PackBotBuildArg(Rotation), false, Replacements, Unused) != 0;
+    }
+
     inline bool BuildCover(Bot& B, AActor* Threat, bool Ramp=false, int BoxFace=-1, const FVector* Destination=nullptr)
     {
         if(BotBuildBlocked(B))return false;
@@ -4942,11 +4964,8 @@ namespace SpectraBots
         if(Ramp)L=BotTilePivot(Cell,Offset,float(R.Yaw));
         char GridLog[200]; snprintf(GridLog, sizeof(GridLog), "cover grid=%.0f height=%.0f offset=%.0f,%.0f,%.0f place=%.0f,%.0f,%.0f\n", Grid, Height, Offset.X, Offset.Y, Offset.Z, L.X, L.Y, L.Z); (void)GridLog; // per-piece grid lines removed: they made full-match logs too large to share
         if (FlatDistance(L, P) < 100) continue;
-        struct PackedVector { uint8 Bytes[12]; } PL{}, PR{};
-        memcpy(&PL, &L, 12); memcpy(&PR, &R, 12);
         TArray<ABuildingSMActor*> Replacements; char Unused = 0;
-        auto CantBuild = (__int64(*)(UWorld*, const UClass*, PackedVector, PackedVector, bool, TArray<ABuildingSMActor*>*, char*))CantBuild_;
-        auto Denied = CantBuild(UWorld::GetWorld(), WallClass, PL, PR, false, &Replacements, &Unused);
+        auto Denied = BotBuildDenied(WallClass, L, R, &Replacements, &Unused);
         bool Replace = Replacements.Num() != 0; Replacements.Free();
         bool Reach=!Denied && !Replace && BotCanReachBuild(B,Ramp?Cell:L,StairBase);
         if(!Reach && !Denied && !Replace && Ramp && BuildFightSeason() && SupportBuild && SupportBuild->bPlayerPlaced && SupportBuild->Team==B.State->TeamIndex && SupportBuild->Class->Name.ToString().find("Stair")!=std::string::npos){
@@ -4997,11 +5016,8 @@ namespace SpectraBots
         // Mesh center is +SnapOffset from the actor pivot; align the visible tile.
         FRotator R{};R.Yaw=Yaw;
         L=Yaw!=0.f?BotTilePivot(L,Offset,Yaw):BotTilePivot(L,Offset);
-        struct PackedVector{uint8 Bytes[12];}PL{},PR{};
-        memcpy(&PL,&L,12);memcpy(&PR,&R,12);
         TArray<ABuildingSMActor*> Replacements;char Unused=0;
-        auto Check=(__int64(*)(UWorld*,const UClass*,PackedVector,PackedVector,bool,TArray<ABuildingSMActor*>*,char*))CantBuild_;
-        auto Denied=Check(UWorld::GetWorld(),Type,PL,PR,false,&Replacements,&Unused);
+        auto Denied=BotBuildDenied(Type,L,R,&Replacements,&Unused);
         bool Replace=Replacements.Num()!=0;Replacements.Free();
         if(Denied || Replace || !BotCanReachBuild(B,Cell))return false;
         if(!BeginBotBuild(B))return false;
@@ -5886,10 +5902,8 @@ namespace SpectraBots
                 B.RevivePieces[Face]=Piece;Existing.Free();return true;}
         }Existing.Free();
         if(BuildingMaterials(B)<10)return false;
-        struct PackedVector{uint8 Bytes[12];}PL{},PR{};memcpy(&PL,&L,12);memcpy(&PR,&R,12);
         TArray<ABuildingSMActor*> Replacements;char Unused=0;
-        auto Check=(__int64(*)(UWorld*,const UClass*,PackedVector,PackedVector,bool,TArray<ABuildingSMActor*>*,char*))CantBuild_;
-        auto Denied=Check(UWorld::GetWorld(),Type,PL,PR,false,&Replacements,&Unused);
+        auto Denied=BotBuildDenied(Type,L,R,&Replacements,&Unused);
         bool Replace=Replacements.Num()!=0;Replacements.Free();
         if(Denied || Replace){
             if(Face==4){bool Hit=false;FVector Ground{},Normal{};auto Top=L,Bottom=L;Top.Z+=80;Bottom.Z-=100;
@@ -6726,10 +6740,8 @@ namespace SpectraBots
         // The stair climbs back toward the bot: its climb direction (yaw - 90) is the opposite of Yaw.
         FRotator Rot{};Rot.Yaw=Yaw-90.f;
         auto L=BotTilePivot(Cell,Offset,Rot.Yaw);
-        struct PackedVector{uint8 Bytes[12];}PL{},PR{};memcpy(&PL,&L,12);memcpy(&PR,&Rot,12);
         TArray<ABuildingSMActor*> Replacements;char Unused=0;
-        auto Check=(__int64(*)(UWorld*,const UClass*,PackedVector,PackedVector,bool,TArray<ABuildingSMActor*>*,char*))CantBuild_;
-        auto Denied=Check(UWorld::GetWorld(),Type,PL,PR,false,&Replacements,&Unused);
+        auto Denied=BotBuildDenied(Type,L,Rot,&Replacements,&Unused);
         bool Replace=Replacements.Num()!=0;Replacements.Free();
         if(Denied || Replace){++StatBuildFail;if(++B.BuildFailStreak>=4){B.BuildFailStreak=0;B.BuildBackoffUntil=GetTickCount64()+1500;}return false;}
         if(!BeginBotBuild(B))return false;
@@ -10579,9 +10591,8 @@ if(GetEnvironmentVariableW(L"TILTED_KNOCK_VISIBILITY_TEST",nullptr,0) && B.Bleed
         FinishHarvest(B);StopBotFire(B);B.WallTakeWait-=DT;if(B.WallTakeWait>0)return true;
         if(B.WallTakePending){
             B.WallTakePending=false;auto Type=BotBuildClass(B,"Solid");if(!Type || !CantBuild_ || BuildingMaterials(B)<10 || BotBuildBlocked(B))return false;
-            struct Packed {uint8 Bytes[12];} L{},R{};memcpy(&L,&B.WallTakeLocation,12);memcpy(&R,&B.WallTakeRotation,12);
-            TArray<ABuildingSMActor*> Existing;char Unused=0;auto Check=(__int64(*)(UWorld*,const UClass*,Packed,Packed,bool,TArray<ABuildingSMActor*>*,char*))CantBuild_;
-            bool Denied=Check(UWorld::GetWorld(),Type,L,R,false,&Existing,&Unused)!=0 || Existing.Num()!=0;Existing.Free();
+            TArray<ABuildingSMActor*> Existing;char Unused=0;
+            bool Denied=BotBuildDenied(Type,B.WallTakeLocation,B.WallTakeRotation,&Existing,&Unused) || Existing.Num()!=0;Existing.Free();
             if(Denied){AppendBotLog("wall take: native placement denied; opponent retains slot\n");return false;}
             if(!BeginBotBuild(B))return false;
             auto Wall=UWorld::SpawnActorUnfinished<ABuildingSMActor>(Type,B.WallTakeLocation,B.WallTakeRotation,B.Controller);if(!Wall)return false;
