@@ -1,4 +1,5 @@
 #include "pch.h"
+#include <unordered_set>
 #include "../Public/FortPlayerControllerAthena.h"
 #include "../../Erbium/Public/Configuration.h"
 #include "../../Erbium/Public/Events.h"
@@ -955,6 +956,10 @@ void AFortPlayerControllerAthena::ServerPlayEmoteItem_(UObject* Context, FFrame&
 
     if (!PlayerController || !PlayerController->MyFortPawn || !Asset)
         return;
+    if (!PlayerController->PlayerState || !PlayerController->Pawn)
+        return;
+    if (PlayerController->MyFortPawn->bActorIsBeingDestroyed)
+        return;
 
     auto AbilitySystemComponent = ((AFortPlayerStateAthena*)PlayerController->PlayerState)->AbilitySystemComponent;
 
@@ -1085,6 +1090,32 @@ uint64 RemoveFromAlivePlayers_ = 0;
 extern bool HandleSyndicateBotDeathReport(AFortPlayerControllerAthena*, FFortPlayerDeathReport&);
 extern bool IsSyndicateFinalElimination(AFortPlayerPawnAthena*);
 extern bool RemoveSyndicateHumanFromBotMatch(AFortPlayerControllerAthena*);
+// The 24.30 native ClientOnPawnDied can be entered with a misaligned stack (the
+// engine's RPC thunk). Our hook saves XMM registers with movaps at rsp-0x48, which
+// faults with #GP when RSP is not 8 mod 16 at entry. Route the detour through a
+// tiny thunk that aligns the stack before calling the C++ hook.
+static void* MakeStackAlignedDetour(void* Target)
+{
+    auto Stub = (uint8_t*)VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!Stub)
+        return nullptr;
+    size_t P = 0;
+    auto Put = [&](uint8_t B) { Stub[P++] = B; };
+    // push rbp; mov rbp,rsp; and rsp,-16; sub rsp,0x20
+    Put(0x55); Put(0x48); Put(0x89); Put(0xE5);
+    Put(0x48); Put(0x83); Put(0xE4); Put(0xF0);
+    Put(0x48); Put(0x83); Put(0xEC); Put(0x20);
+    // mov rax, imm64; call rax
+    Put(0x48); Put(0xB8);
+    uint64_t Addr = (uint64_t)Target;
+    memcpy(Stub + P, &Addr, sizeof(Addr)); P += sizeof(Addr);
+    Put(0xFF); Put(0xD0);
+    // mov rsp,rbp; pop rbp; ret
+    Put(0x48); Put(0x89); Put(0xEC); Put(0x5D); Put(0xC3);
+    FlushInstructionCache(GetCurrentProcess(), Stub, P);
+    return Stub;
+}
+
 void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* PlayerController, FFortPlayerDeathReport& DeathReport)
 {
     if (HandleSyndicateBotDeathReport(PlayerController, DeathReport))
@@ -1115,8 +1146,8 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
         }
     }
 
-    auto KillerPlayerState = (AFortPlayerStateAthena*)DeathReport.KillerPlayerState;
-    auto KillerPawn = (AFortPlayerPawnAthena*)DeathReport.KillerPawn;
+    auto KillerPlayerState = DeathReport.ResolveKillerState();
+    auto KillerPawn = DeathReport.ResolveKillerPawn();
     auto KillerPlayerController = KillerPlayerState ? (AFortPlayerControllerAthena*)KillerPlayerState->Owner : nullptr;
 
     if (VersionInfo.FortniteVersion > 1.8 || VersionInfo.EngineVersion >= 4.19)
@@ -1132,11 +1163,20 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
                 PlayerState->DeathInfo.Killer = KillerPlayerState;
             if (FDeathInfo::HasDeathLocation())
                 PlayerState->DeathInfo.DeathLocation = PlayerState->HasPawnDeathLocation() ? PlayerState->PawnDeathLocation : (PlayerController->Pawn ? PlayerController->Pawn->K2_GetActorLocation() : FVector());
+            // 24.30 removed Tags from FFortPlayerDeathReport: use an empty tag
+            // container instead of reading the missing property (offset -1 used to
+            // hand ToDeathCause a Data=-1 container and crash the host).
+            FGameplayTagContainer EmptyDeathTags{};
+            bool HasReportTags = FFortPlayerDeathReport::HasTags();
+            FGameplayTagContainer& DeathTags = HasReportTags ? DeathReport.Tags : EmptyDeathTags;
             if (FDeathInfo::HasDeathTags())
-                PlayerState->DeathInfo.DeathTags = VersionInfo.FortniteVersion >= 11 ? DeathReport.Tags : (PlayerController->Pawn ? *(FGameplayTagContainer*)(__int64(&PlayerController->Pawn->MoveSoundStimulusBroadcastInterval) + 0x10) : FGameplayTagContainer());
+                PlayerState->DeathInfo.DeathTags = VersionInfo.FortniteVersion >= 11 ? DeathTags : (PlayerController->Pawn ? *(FGameplayTagContainer*)(__int64(&PlayerController->Pawn->MoveSoundStimulusBroadcastInterval) + 0x10) : FGameplayTagContainer());
             if (FDeathInfo::HasDeathClassSlot())
                 PlayerState->DeathInfo.DeathClassSlot = -1;
-            PlayerState->DeathInfo.DeathCause = ToDeathCause(PlayerController->Pawn, DeathReport.Tags, PlayerState->DeathInfo.bDBNO);
+            uint8 DeathCause = HasReportTags ? ToDeathCause(PlayerController->Pawn, DeathTags, PlayerState->DeathInfo.bDBNO) : 0;
+            if (!HasReportTags && !KillerPawn && PlayerController->MyFortPawn && PlayerController->MyFortPawn->HasLastFallDistance() && PlayerController->MyFortPawn->LastFallDistance > 0.f)
+                DeathCause = 1; // EDeathCause::FallDamage
+            PlayerState->DeathInfo.DeathCause = DeathCause;
             // PlayerState->DeathInfo.Downer = KillerPlayerState;
             if (FDeathInfo::HasFinisherOrDowner())
                 PlayerState->DeathInfo.FinisherOrDowner = KillerPlayerState ? KillerPlayerState : PlayerState;
@@ -1247,10 +1287,11 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
             PlayerState->OnRep_Place();
 
             AFortWeapon* DamageCauser = nullptr;
+            auto DamageCauserActor = DeathReport.ResolveDamageCauser();
             static auto ProjectileBaseClass = FindClass("FortProjectileBase");
-            if (ProjectileBaseClass && DeathReport.DamageCauser && DeathReport.DamageCauser->IsA(ProjectileBaseClass))
+            if (ProjectileBaseClass && DamageCauserActor && DamageCauserActor->IsA(ProjectileBaseClass))
             {
-                auto Owner = DeathReport.DamageCauser->Owner;
+                auto Owner = DamageCauserActor->Owner;
 
                 if (Owner && Owner->Cast<AFortWeapon>())
                     DamageCauser = (AFortWeapon*)Owner;
@@ -1259,7 +1300,7 @@ void AFortPlayerControllerAthena::ClientOnPawnDied(AFortPlayerControllerAthena* 
                 else if (auto Pawn = Owner ? Owner->Cast<AFortPlayerPawnAthena>() : nullptr)
                     DamageCauser = (AFortWeapon*)Pawn->CurrentWeapon;
             }
-            else if (auto Weapon = DeathReport.DamageCauser ? DeathReport.DamageCauser->Cast<AFortWeapon>() : nullptr)
+            else if (auto Weapon = DamageCauserActor ? DamageCauserActor->Cast<AFortWeapon>() : nullptr)
                 DamageCauser = Weapon;
             if (!RemoveSyndicateHumanFromBotMatch(PlayerController) && RemoveFromAlivePlayers_)
             {
@@ -2521,7 +2562,31 @@ void AFortPlayerControllerAthena::ServerCheat(UObject* Context, FFrame& Stack)
 }
 
 extern bool bDidntFind;
+// The launcher does not capture the host's stdout (its log files are empty), so a printf
+// diagnostic is invisible. NetDriver.cpp points this at the bot log once the bot stack is up.
+void (*SyndicateDiagnosticLog)(const char*) = nullptr;
+static void DiagnosticLog(const char* Text)
+{
+    if (SyndicateDiagnosticLog) SyndicateDiagnosticLog(Text);
+    else printf("%s", Text);
+}
+// The interact RPC lives on FortControllerComponent_Interaction from Chapter 3 on, but older
+// classes (and the controller class itself, which still carries a ServerAttemptInteract stub)
+// also expose it. Only one of the two was hooked, chosen once at boot, so on a build where the
+// other path is the one the game uses none of the interaction handling below ran. Both entry
+// points now share this worker and each keeps its own original.
+static void (*ServerAttemptInteractComponent_OG)(UObject*, FFrame&) = nullptr;
 void AFortPlayerControllerAthena::ServerAttemptInteract_(UObject* Context, FFrame& Stack)
+{
+    ServerAttemptInteractWorker(Context, Stack, ServerAttemptInteract_OG);
+}
+
+void AFortPlayerControllerAthena::ServerAttemptInteractComponent_(UObject* Context, FFrame& Stack)
+{
+    ServerAttemptInteractWorker(Context, Stack, ServerAttemptInteractComponent_OG);
+}
+
+void AFortPlayerControllerAthena::ServerAttemptInteractWorker(UObject* Context, FFrame& Stack, void (*Original)(UObject*, FFrame&))
 {
     AActor* ReceivingActor = *(AActor**)Stack.Locals;
     /*AActor* ReceivingActor;
@@ -2541,11 +2606,28 @@ void AFortPlayerControllerAthena::ServerAttemptInteract_(UObject* Context, FFram
 
     AFortPlayerControllerAthena* PlayerController = nullptr;
 
-    static auto bIsComp = Context->IsA(FindClass("FortControllerComponent_Interaction"));
+    // Resolve the controller per call. This used to be a function-local static computed on the
+    // first interaction of the process, so one early call decided how every later call was
+    // dispatched (a component context then reached the controller cast directly, or the other
+    // way round).
+    auto bIsComp = Context->IsA(FindClass("FortControllerComponent_Interaction"));
     if (bIsComp)
         PlayerController = (AFortPlayerControllerAthena*)((UActorComponent*)Context)->GetOwner();
     else
         PlayerController = (AFortPlayerControllerAthena*)Context;
+    if (!PlayerController)
+        return;
+    // Interaction trace for the next playtest: the bot log is the only server-side record and it
+    // had nothing about what the player tried to interact with. Capped to the first distinct actor
+    // classes so it cannot flood a match.
+    if (ReceivingActor)
+    {
+        static std::unordered_set<std::string> Seen;
+        std::string Class = ReceivingActor->Class ? ReceivingActor->Class->Name.ToString().c_str() : "?";
+        if (Seen.size() < 24 && Seen.insert(Class).second)
+            {auto PS=(AFortPlayerStateAthena*)PlayerController->PlayerState;const bool Bot=PS && PS->HasbIsABot() && PS->bIsABot;
+             char L[256];snprintf(L,sizeof(L),"[Interact] %s (%s, %s)\n", Class.c_str(), bIsComp ? "via interaction component" : "via controller", Bot ? "bot" : "player");DiagnosticLog(L);}
+    }
 
     auto Pawn = (AFortPlayerPawnAthena*)PlayerController->Pawn;
 
@@ -2574,7 +2656,7 @@ void AFortPlayerControllerAthena::ServerAttemptInteract_(UObject* Context, FFram
         UFortLootPackage::SpawnLootHook(Container);
     /*else if (auto Vehicle = ReceivingActor->Cast<AFortAthenaVehicle>())
     {
-        ServerAttemptInteract_OG(Context, Stack);
+        Original(Context, Stack);
         sendStat();
 
         UFortVehicleSeatWeaponComponent* SeatWeaponComponent = nullptr;
@@ -2669,7 +2751,7 @@ void AFortPlayerControllerAthena::ServerAttemptInteract_(UObject* Context, FFram
             CollectorActor->bCurrentInteractionSuccess = false;
             CollectorActor->ControllingPlayer = nullptr;
             CollectorActor->Call(CollectorActor->GetFunction("BlueprintOnInteract"), PlayerController->MyFortPawn);
-            ServerAttemptInteract_OG(Context, Stack);
+            Original(Context, Stack);
             sendStat();
             return;
         }
@@ -2685,7 +2767,7 @@ void AFortPlayerControllerAthena::ServerAttemptInteract_(UObject* Context, FFram
                 CollectorActor->ControllingPlayer = nullptr;
                 CollectorActor->Call(CollectorActor->GetFunction("BlueprintOnInteract"), Pawn);
                 // CollectorActor->PlayVendFailFX();
-                ServerAttemptInteract_OG(Context, Stack);
+                Original(Context, Stack);
                 sendStat();
                 return;
             }
@@ -2737,8 +2819,54 @@ void AFortPlayerControllerAthena::ServerAttemptInteract_(UObject* Context, FFram
         LockDevice->OnRep_CurrentLockState();
     }
 
-    ServerAttemptInteract_OG(Context, Stack);
+    Original(Context, Stack);
     sendStat();
+    // One-shot probe: the bounty board runs its own blueprint entry and still does nothing, because
+    // the Ch4 bounty system lives in replicated properties (PlayersGrantedBounty, PlayerBounty,
+    // OnLocalPlayerGrantedBounty). List what the player controller, the player state and the game
+    // state actually carry so the grant can be written against real fields.
+    if (ReceivingActor && ReceivingActor->Class && std::string(ReceivingActor->Class->Name.ToString().c_str()).find("BountyBoard") != std::string::npos)
+    {
+        static bool Probed = false;
+        if (!Probed)
+        {
+            Probed = true;
+            auto Dump = [](UObject* Obj, const char* What) {
+                if (!Obj || !Obj->Class) return;
+                std::string Line = std::string("bounty probe: ") + What + ":";
+                for (const UStruct* C = Obj->Class; C; C = (const UStruct*)C->GetSuper())
+                {
+                    const std::string CN = C->Name.ToString().c_str();
+                    if (C != Obj->Class && CN.size() > 1 && CN.substr(CN.size() - 2) != "_C") break;
+                    for (const UField* F = C->GetChildren(); F; F = F->GetNext())
+                    {
+                        const std::string FN = F->GetName().ToString().c_str();
+                        if (FN.find("Bounty") == std::string::npos) continue;
+                        const std::string FC = F->Class ? F->Class->Name.ToString().c_str() : "?";
+                        if (Line.size() < 700) Line += " " + FN + "(" + FC + ")";
+                    }
+                }
+                Line += "\n";
+                {char L2[800];snprintf(L2,sizeof(L2),"%s",Line.c_str());DiagnosticLog(L2);}
+            };
+            Dump(PlayerController, "controller");
+            Dump((UObject*)PlayerController->PlayerState, "playerstate");
+            if (auto W = UWorld::GetWorld()) Dump(W->GameState, "gamestate");
+        }
+    }
+    // Quest props (bounty boards and friends) reach the server - the trace above shows the player's
+    // request - but do nothing offline. Their blueprint logic is what starts the bounty, and the
+    // native call does not run it here, so run the actor's own interaction entry as a fallback.
+    if (Pawn && ReceivingActor && ReceivingActor->Class)
+    {
+        const std::string Class = ReceivingActor->Class->Name.ToString().c_str();
+        if (Class.find("BountyBoard") != std::string::npos || Class.find("QuestProp") != std::string::npos)
+            if (auto Fn = ReceivingActor->GetFunction("BlueprintOnInteract"))
+            {
+                ReceivingActor->Call<void>(Fn, Pawn);
+                {char L[256];snprintf(L,sizeof(L),"[Interact] %s BlueprintOnInteract fallback\n", Class.c_str());DiagnosticLog(L);}
+            }
+    }
     // return bIsComp ? (void)callOG(((UFortControllerComponent_Interaction*)Context), Stack.GetCurrentNativeFunction(), ServerAttemptInteract, ReceivingActor, InteractComponent,
     // InteractType, OptionalObjectData, InteractionBeingAttempted, RequestID) : callOG(PlayerController, Stack.GetCurrentNativeFunction(), ServerAttemptInteract, ReceivingActor,
     // InteractComponent, InteractType, OptionalObjectData, InteractionBeingAttempted, RequestID);
@@ -3630,11 +3758,26 @@ void AFortPlayerControllerAthena::PostLoadHook()
     Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerPlayEmoteItem"), ServerPlayEmoteItem_);
     Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerPlaySprayItem"), ServerPlayEmoteItem_);
 
-    auto ClientOnPawnDiedAddr =
-        FindFunctionCall(L"ClientOnPawnDied", VersionInfo.EngineVersion == 4.16
-                                                  ? std::vector<uint8_t>{ 0x48, 0x89, 0x54 }
-                                                  : (VersionInfo.FortniteVersion >= 24 && VersionInfo.FortniteVersion < 25 ? std::vector<uint8_t>{ 0x48, 0x8B, 0xC4 } : std::vector<uint8_t>{ 0x48, 0x89, 0x5C }));
-    Hooking::Hook(ClientOnPawnDiedAddr, ClientOnPawnDied, ClientOnPawnDiedOG);
+    std::vector<uint8_t> ClientOnPawnDiedPrologue;
+    if (VersionInfo.EngineVersion == 4.16)
+        ClientOnPawnDiedPrologue = { 0x48, 0x89, 0x54 };
+    else if (VersionInfo.FortniteVersion >= 24.30 && VersionInfo.FortniteVersion < 25)
+        // 24.30's function starts with mov [rsp+8],rbx; mov [rsp+0x10],rsi.
+        // Without a matching prologue FindFunctionCall returns the FName reference
+        // itself, hooking mid-instruction so rdx is not the death report and the
+        // crash handler reads a garbage tag container.
+        ClientOnPawnDiedPrologue = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10 };
+    else if (VersionInfo.FortniteVersion >= 24 && VersionInfo.FortniteVersion < 25)
+        ClientOnPawnDiedPrologue = { 0x48, 0x8B, 0xC4 };
+    else
+        ClientOnPawnDiedPrologue = { 0x48, 0x89, 0x5C };
+    auto ClientOnPawnDiedAddr = FindFunctionCall(L"ClientOnPawnDied", ClientOnPawnDiedPrologue);
+    if (ClientOnPawnDiedAddr && memcmp((void*)ClientOnPawnDiedAddr, ClientOnPawnDiedPrologue.data(), ClientOnPawnDiedPrologue.size()) != 0)
+        ClientOnPawnDiedAddr = 0;
+    void* ClientOnPawnDiedDetour = MakeStackAlignedDetour((void*)&AFortPlayerControllerAthena::ClientOnPawnDied);
+    if (!ClientOnPawnDiedDetour)
+        ClientOnPawnDiedDetour = (void*)&AFortPlayerControllerAthena::ClientOnPawnDied;
+    Hooking::Hook(ClientOnPawnDiedAddr, ClientOnPawnDiedDetour, ClientOnPawnDiedOG);
 
     if (VersionInfo.FortniteVersion >= 16)
         Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerClientIsReadyToRespawn"), ServerClientIsReadyToRespawn);
@@ -3642,11 +3785,18 @@ void AFortPlayerControllerAthena::PostLoadHook()
     if (FConfiguration::bEnableCheats)
         Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerCheat"), ServerCheat);
 
+    // Hook both interact entry points. The controller stub and the interaction component RPC are
+    // separate functions on 24.30, and which one the game calls depends on the build, so installing
+    // only the first one found left one of the two paths unhooked.
     auto ServerAttemptInteractPC = GetDefaultObj()->GetFunction("ServerAttemptInteract");
-    if (!ServerAttemptInteractPC)
-        Hooking::ExecHook(DefaultObjImpl("FortControllerComponent_Interaction")->GetFunction("ServerAttemptInteract"), ServerAttemptInteract_, ServerAttemptInteract_OG);
-    else
+    auto InteractComponentDefault = DefaultObjImpl("FortControllerComponent_Interaction");
+    UFunction* ServerAttemptInteractComp = InteractComponentDefault ? InteractComponentDefault->GetFunction("ServerAttemptInteract") : nullptr;
+    if (ServerAttemptInteractPC)
         Hooking::ExecHook(ServerAttemptInteractPC, ServerAttemptInteract_, ServerAttemptInteract_OG);
+    if (ServerAttemptInteractComp && ServerAttemptInteractComp != ServerAttemptInteractPC)
+        Hooking::ExecHook(ServerAttemptInteractComp, ServerAttemptInteractComponent_, ServerAttemptInteractComponent_OG);
+    if (!ServerAttemptInteractPC && !ServerAttemptInteractComp)
+        printf("ServerAttemptInteract was not found; interactions will not be tracked\n");
 
     Hooking::ExecHook(GetDefaultObj()->GetFunction("ServerDropAllItems"), ServerDropAllItems);
 

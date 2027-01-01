@@ -45,6 +45,7 @@ struct Tuning {
     int   Slots = 5;
     float PoiRadius = 3000.f;      // looting stays around the landing spot / POI
     float MaxLootTime = 240.f;     // leave the POI after this even if incomplete (2017: shorter)
+    float FinishPoiTime = 40.f;    // with the core kit complete, how long to keep finishing nearby loot
     float HearRadius = 2500.f;     // gunfire this close interrupts looting
     float ThreatQuiet = 3.f;       // seconds without threat before going back to looting
     float CloseRange = 1200.f;     // combat readiness: shotgun when the threat is this close
@@ -169,7 +170,8 @@ inline Decision Next(Memory& M, const Signals& S, const Loadout& L, const Tuning
         // Incomplete loadout: keep looting this POI (or search wider if it is empty), within the time cap.
         if (S.SinceLanding < T.MaxLootTime) { M.P = Phase::LootPoi; D.Why = S.PoiCleared ? "loadout incomplete: searching wider" : "loadout incomplete: looting POI"; }
         else { M.P = S.WantMaterials ? Phase::Farm : Phase::Rotate; D.Why = "loot time over: moving on"; }
-    } else if (!S.PoiCleared && S.SinceLanding < T.MaxLootTime * .5f) {
+    } else if (!S.PoiCleared && S.SinceLanding < (std::min)(T.MaxLootTime * .5f, T.FinishPoiTime)) {
+        // With the core kit complete, only a short stop to finish nearby loot; then farm/rotate.
         M.P = Phase::LootPoi; D.Why = "loadout complete: finishing the POI";
     } else {
         M.P = S.WantMaterials ? Phase::Farm : Phase::Rotate; D.Why = S.WantMaterials ? "looted: farming materials" : "looted: rotating";

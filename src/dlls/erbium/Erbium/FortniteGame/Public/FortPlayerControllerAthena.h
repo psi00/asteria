@@ -8,6 +8,52 @@
 #include "FortVolume.h"
 #include "GameplayTagContainer.h"
 
+// EFortCustomPartType changed its order on newer builds: 24.30 has Head, Hat,
+// Body, MiscOrTail, Backpack, Gameplay, Face instead of the old Head, Body,
+// Hat, Backpack, Charm, Face. Read the live enum so CharacterParts indices and
+// ServerChoosePart slot numbers match the running build instead of assuming
+// the 4.x layout.
+struct FSyndicateCharacterPartSlots
+{
+    int Head = 0, Hat = 2, Body = 1, MiscOrTail = -1, Backpack = 3, Gameplay = -1, Face = 5, NumTypes = 6;
+};
+
+inline const FSyndicateCharacterPartSlots& SyndicateCharacterPartSlots()
+{
+    static const FSyndicateCharacterPartSlots Slots = []
+    {
+        FSyndicateCharacterPartSlots S;
+        // Fallbacks follow the build's known enum order even if the live enum
+        // lookup fails: 23+ added Hat/MiscOrTail/Gameplay slots (Body=2, Backpack=4).
+        if (VersionInfo.FortniteVersion >= 23)
+        {
+            S.Hat = 1; S.Body = 2; S.MiscOrTail = 3;
+            S.Backpack = 4; S.Gameplay = 5; S.Face = 6; S.NumTypes = 7;
+        }
+        if (auto E = SDK::FindEnum("EFortCustomPartType"))
+        {
+            auto V = [&](const char* Name, int Fallback) {
+                int64 Value = E->GetValue(Name);
+                return Value >= 0 && Value < 8 ? int(Value) : Fallback;
+            };
+            S.Head = V("Head", S.Head);
+            S.Hat = V("Hat", S.Hat);
+            S.Body = V("Body", S.Body);
+            S.MiscOrTail = V("MiscOrTail", S.MiscOrTail);
+            S.Backpack = V("Backpack", S.Backpack);
+            S.Gameplay = V("Gameplay", S.Gameplay);
+            S.Face = V("Face", S.Face);
+            int MaxSlot = S.Head;
+            for (int Value : {S.Head, S.Hat, S.Body, S.MiscOrTail, S.Backpack, S.Gameplay, S.Face})
+                if (Value > MaxSlot) MaxSlot = Value;
+            int N = V("NumTypes", MaxSlot + 1);
+            S.NumTypes = N > MaxSlot && N <= 8 ? N : MaxSlot + 1;
+        }
+        return S;
+    }();
+    return Slots;
+}
+
 class UAthenaPickaxeItemDefinition : public UFortItemDefinition
 {
 public:
@@ -54,6 +100,9 @@ public:
     UCLASS_COMMON_MEMBERS(UAthenaCharacterItemDefinition);
 
     DEFINE_PROP(HeroDefinition, UFortHeroType*);
+    // 24.30: outfits carry their parts inline instead of via HeroDefinition ->
+    // Specializations (the hero types have no Specializations on this build).
+    DEFINE_PROP(BaseCharacterParts, TArray<TSoftObjectPtr<UCustomCharacterPart>>);
 };
 
 struct FPartVariantDef
@@ -110,6 +159,33 @@ public:
     DEFINE_STRUCT_NEWOBJ_PROP(KillerPawn, AFortPlayerPawnAthena);
     DEFINE_STRUCT_PROP(Tags, FGameplayTagContainer);
     DEFINE_STRUCT_NEWOBJ_PROP(DamageCauser, AActor);
+
+    // 24.30 removed KillerPlayerState, Tags and DamageCauser from
+    // FFortPlayerDeathReport (it carries KillerPawn/KillerWeapon instead). Reading
+    // a missing reflected property returns offset -1 and used to pass a garbage
+    // FGameplayTagContainer (Data=-1) into ToDeathCause, crashing the host.
+    AFortPlayerPawnAthena* ResolveKillerPawn() const
+    {
+        return HasKillerPawn() ? GetKillerPawn() : nullptr;
+    }
+    AFortPlayerStateAthena* ResolveKillerState() const
+    {
+        if (HasKillerPlayerState())
+            return GetKillerPlayerState();
+        auto KillerPawn = ResolveKillerPawn();
+        return KillerPawn ? (AFortPlayerStateAthena*)KillerPawn->PlayerState : nullptr;
+    }
+    AActor* ResolveDamageCauser() const
+    {
+        if (HasDamageCauser())
+            return GetDamageCauser();
+        auto KillerPawn = ResolveKillerPawn();
+        return KillerPawn ? (AActor*)KillerPawn->CurrentWeapon : nullptr;
+    }
+    FGameplayTagContainer* ResolveTags()
+    {
+        return HasTags() ? &GetTags() : nullptr;
+    }
 };
 
 class UAthenaDanceItemDefinition : public UObject
@@ -388,6 +464,8 @@ public:
     static void ServerCheat(UObject*, FFrame&);
     DefHookOg(void, ClientOnPawnDied, AFortPlayerControllerAthena*, FFortPlayerDeathReport&);
     DefUHookOg(ServerAttemptInteract_);
+    static void ServerAttemptInteractComponent_(UObject*, FFrame&);
+    static void ServerAttemptInteractWorker(UObject*, FFrame&, void (*)(UObject*, FFrame&));
     void InternalPickup(FFortItemEntry*);
     static void ServerDropAllItems(UObject*, FFrame&);
     static void SpawnToyInstance(UObject*, FFrame&, AActor**);

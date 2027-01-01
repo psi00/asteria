@@ -14,7 +14,7 @@ int ApplySyndicateStyles(AFortPlayerControllerAthena*, AFortPlayerPawnAthena*, U
 void ValidateSyndicateLegacyLocker(AFortPlayerControllerAthena*, AFortPlayerPawnAthena*) {}
 void SyndicateHumanStat(AFortPlayerControllerAthena*, AActor*, int, int) {}
 void SyndicateApplySiphonFor(AFortPlayerControllerAthena*) {}
-void SyndicateHeroPartsLegacy(UFortHeroType*, const UObject* (&)[6]) {}
+void SyndicateHeroPartsLegacy(UFortHeroType* Hero, const UObject* (&Parts)[8]) { SpectraBots::ResolveHeroParts(Hero, Parts); }
 void SyndicateLateGameAdoptStormCenter() {}
 bool HandleSyndicateBotDeathReport(AFortPlayerControllerAthena* PC, FFortPlayerDeathReport& Report) { return SpectraBots::HandleDeathReport(PC, Report); }
 bool IsSyndicateFinalElimination(AFortPlayerPawnAthena* Pawn) { return Pawn && SpectraBots::FinalizingHumanPawn == Pawn; }
@@ -815,6 +815,8 @@ void FlushNetDormancy(AActor* Actor)
 
 void UNetDriver::PostLoadHook()
 {
+    extern void (*SyndicateDiagnosticLog)(const char*);
+    SyndicateDiagnosticLog = [](const char* Text) { SpectraBots::AppendBotLog(Text); };
     if (VersionInfo.EngineVersion == 4.16)
     {
         NetworkObjectListOffset = 0x3f8;

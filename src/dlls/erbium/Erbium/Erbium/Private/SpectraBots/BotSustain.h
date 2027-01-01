@@ -72,6 +72,10 @@ struct Tuning {
     // Farming
     int   TargetMaterialCount = 500;   // farm when wood+stone+metal is below this...
     int   FarmUntil = 750;             // ...until this
+    // Optional per-type goals (Arena). When any is > 0 these replace the total targets for
+    // deciding whether/what to farm: e.g. 500 wood / 300 stone / 300 metal.
+    int   TargetWood = -1, TargetStone = -1, TargetMetal = -1;
+    bool PerTypeTargets() const { return TargetWood > 0 || TargetStone > 0 || TargetMetal > 0; }
     float FarmRadius = 2500.f;         // props searched within this distance
     float LateGameCircle = 4;          // from this circle stone/metal are valued too
 };
@@ -186,6 +190,13 @@ struct Materials { int Wood = 0, Stone = 0, Metal = 0; int Total() const { retur
 // Farm now? Only in loot/patrol, never in a fight, the storm, or a tight rotation.
 inline bool WantFarm(const Materials& M, bool& Farming, bool Engaged, bool InStorm, float ZoneSlack, bool HasLoadout, const Tuning& T) {
     if (!T.Enabled || Engaged || InStorm || ZoneSlack < 20.f || !HasLoadout) { Farming = false; return false; }
+    if (T.PerTypeTargets()) {
+        const bool Done = M.Wood >= T.TargetWood && M.Stone >= T.TargetStone && M.Metal >= T.TargetMetal;
+        const bool Need = M.Wood < T.TargetWood || M.Stone < T.TargetStone || M.Metal < T.TargetMetal;
+        if (Farming) { if (Done) Farming = false; }
+        else if (Need) Farming = true;
+        return Farming;
+    }
     if (Farming) { if (M.Total() >= T.FarmUntil) Farming = false; }
     else if (M.Total() < T.TargetMaterialCount) Farming = true;
     return Farming;
@@ -193,6 +204,14 @@ inline bool WantFarm(const Materials& M, bool& Farming, bool Engaged, bool InSto
 // Which material to look for: wood first (fast boxes) until a solid wood stack; stone/metal when
 // late game or holding a position, and whenever wood is already plentiful.
 inline Mat Wanted(const Materials& M, int Circle, bool Stationary, const Tuning& T) {
+    if (T.PerTypeTargets()) {
+        // Wood first (fast boxes), then the larger remaining deficit between stone and metal.
+        if (M.Wood < T.TargetWood) return Mat::Wood;
+        const int StoneNeed = (std::max)(0, T.TargetStone - M.Stone);
+        const int MetalNeed = (std::max)(0, T.TargetMetal - M.Metal);
+        if (StoneNeed > 0 || MetalNeed > 0) return StoneNeed >= MetalNeed ? Mat::Stone : Mat::Metal;
+        return Mat::Wood;
+    }
     const bool Late = Circle >= int(T.LateGameCircle) || Stationary;
     if (M.Wood < T.TargetMaterialCount / 2 && !(Late && M.Wood >= 150)) return Mat::Wood;
     if (Late) return M.Stone <= M.Metal ? Mat::Stone : Mat::Metal;
@@ -224,6 +243,34 @@ inline bool PropMaterial(const std::string& ClassName, Mat& Out) {
     if (Starts("car_") || Token("car") || Starts("sedan") || Starts("vehicle") || Starts("truck") || Starts("shippingcontainer")) { Out = Mat::Metal; return true; }
     return false;
 }
+// ---- harvest yield and weak points -----------------------------------------------------------
+// Real pickaxe income is not one flat number per hit: a weak-point hit (the blue circle) breaks the prop
+// faster and pays more, and big props (an oak, a boulder, a truck) pay more per hit than a fence or a
+// garden chair. These are behavioural heuristics for the host, kept in one place so they can be tuned
+// against a real 24.30 log (docs/bots/README.md) instead of being scattered through the swing code.
+//
+// Base per-hit yield by material role: wood is the cheapest to farm and the most used (boxes), metal the
+// slowest. Weak-point hits are worth half again as much.
+inline int HarvestYield(Mat Kind, float MaxHealth, bool WeakPoint) {
+    const int Base = Kind == Mat::Wood ? 8 : Kind == Mat::Stone ? 6 : 5;
+    // Prop size: small furniture/fences give less, big trees/rocks/vehicles more (clamped).
+    const float Scale = MaxHealth <= 1.f ? 1.f : std::clamp(MaxHealth / 250.f, .7f, 1.6f);
+    const float Multiplier = WeakPoint ? 1.5f : 1.f;
+    return (std::max)(3, int(std::lround(Base * Scale * Multiplier)));
+}
+
+// Chance a swing lands on the weak point. Bots do not have a crosshair to place: this is the tier's
+// "does the pickaxe land in the circle" chance, and it is deliberately not 100% even for the top tier.
+inline float WeakPointChance(int Skill) {
+    switch (std::clamp(Skill, 0, 4)) {
+    case 0: return .12f;
+    case 1: return .22f;
+    case 2: return .35f;
+    case 3: return .52f;
+    default: return .65f;
+    }
+}
+
 // Score of a candidate prop (higher is better; < 0 = skip).
 inline float PropScore(Mat Gives, Mat Want, float Distance, float Health, bool TakenByOther, const Tuning& T) {
     if (TakenByOther || Distance > T.FarmRadius || Health <= 1) return -1;

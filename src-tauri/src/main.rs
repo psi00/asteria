@@ -1001,7 +1001,7 @@ fn resolve_dlls_dir(cfg: &Config) -> Result<PathBuf, String> {
 }
 
 #[cfg(windows)]
-fn mute_host_audio(app: AppHandle, pid: u32) {
+fn mute_host_audio(app: AppHandle, pid: u32, client_pid: Option<u32>) {
     use windows::core::Interface;
     use windows::Win32::Media::Audio::{
         eConsole, eRender, IAudioSessionControl2, IAudioSessionManager2,
@@ -1026,31 +1026,73 @@ fn mute_host_audio(app: AppHandle, pid: u32) {
         };
     let mut logged = false;
     let mut error_logged = false;
+    let mut host_muted = false;
+    let mut client_cleared = false;
     while inject::process_alive(pid) {
-        let result: windows::core::Result<bool> = (|| unsafe {
+        let result: windows::core::Result<(bool, bool)> = (|| unsafe {
             let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
             let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
             let sessions = manager.GetSessionEnumerator()?;
             let count = sessions.GetCount()?;
+            let mut muted_host = false;
+            let mut saw_client = false;
             for i in 0..count {
                 let control = sessions.GetSession(i)?;
                 let control2: IAudioSessionControl2 = control.cast()?;
-                if control2.GetProcessId().unwrap_or(0) == pid {
+                let session_pid = control2.GetProcessId().unwrap_or(0);
+                if session_pid == pid {
                     let volume: ISimpleAudioVolume = control.cast()?;
                     volume.SetMute(true, std::ptr::null())?;
-                    return Ok(true);
+                    muted_host = true;
+                } else if Some(session_pid) == client_pid {
+                    saw_client = true;
                 }
             }
-            Ok(false)
+            Ok((muted_host, saw_client))
         })();
         match result {
-            Ok(true) => {
-                if !logged {
+            Ok((muted_host, saw_client)) => {
+                if muted_host {
+                    host_muted = true;
+                }
+                // The playable client process shares the Fortnite executable path with the
+                // headless host; on Windows its new audio session can inherit the host's mute.
+                // Clear that once the host is muted, so only the host session stays silent.
+                if host_muted && saw_client && !client_cleared {
+                    let clear: windows::core::Result<()> = (|| unsafe {
+                        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                        let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+                        let sessions = manager.GetSessionEnumerator()?;
+                        let count = sessions.GetCount()?;
+                        for i in 0..count {
+                            let control = sessions.GetSession(i)?;
+                            let control2: IAudioSessionControl2 = control.cast()?;
+                            if Some(control2.GetProcessId().unwrap_or(0)) == client_pid {
+                                let volume: ISimpleAudioVolume = control.cast()?;
+                                volume.SetMute(false, std::ptr::null())?;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    match clear {
+                        Ok(()) => {
+                            client_cleared = true;
+                            let cpid = client_pid.unwrap_or(0);
+                            log_line(&state, format!("host: cleared client audio mute (pid {cpid})"));
+                        }
+                        Err(e) => {
+                            if !error_logged {
+                                log_line(&state, format!("host: client unmute failed: {e}"));
+                                error_logged = true;
+                            }
+                        }
+                    }
+                }
+                if muted_host && !logged {
                     log_line(&state, "host: muted host audio session");
                     logged = true;
                 }
             }
-            Ok(false) => {}
             Err(e) => {
                 if !error_logged {
                     log_line(&state, format!("host: audio mute failed: {e}"));
@@ -1064,7 +1106,7 @@ fn mute_host_audio(app: AppHandle, pid: u32) {
 }
 
 #[cfg(not(windows))]
-fn mute_host_audio(_app: AppHandle, _pid: u32) {}
+fn mute_host_audio(_app: AppHandle, _pid: u32, _client_pid: Option<u32>) {}
 
 fn epic_common_args() -> [String; 4] {
     [
@@ -1191,8 +1233,15 @@ fn start_host(
         kill_child_pid(state, "host", host_pid);
         return Err("host resume failed".into());
     }
+    let client_pid = state
+        .children
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(name, _)| name == "game")
+        .map(|(_, child)| child.id());
     let mute_app = app.clone();
-    thread::spawn(move || mute_host_audio(mute_app, host_pid));
+    thread::spawn(move || mute_host_audio(mute_app, host_pid, client_pid));
 
     let host_app = app.clone();
     let host_dlls = dlls.to_path_buf();

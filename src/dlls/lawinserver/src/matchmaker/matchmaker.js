@@ -3,6 +3,7 @@ const net = require("net");
 const fs = require("fs");
 const path = require("path");
 const ini = require("ini");
+const { execFileSync } = require("child_process");
 const playlists = require("../utils/playlists");
 
 function hostConfig() {
@@ -16,7 +17,28 @@ function hostConfig() {
   }
 }
 
-function hostListening(ip, port) {
+function hostListening(ip, port, hostPid) {
+  // The Unreal host listens on UDP (not TCP) for the game port. Check the UDP socket
+  // and prefer the PID recorded in playlist.active so a different process on the same
+  // port cannot satisfy the wait.
+  if (process.platform === "win32") {
+    try {
+      const out = execFileSync("netstat", ["-ano", "-p", "udp"], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      return out.split(/\r?\n/).some((line) => {
+        const parts = line.trim().split(/\s+/);
+        if (parts.length < 4 || parts[0].toUpperCase() !== "UDP") return false;
+        const local = parts[1];
+        if (!local.endsWith(":" + port)) return false;
+        if (hostPid && parts[parts.length - 1] !== String(hostPid)) return false;
+        return true;
+      });
+    } catch {
+      return false;
+    }
+  }
   return new Promise((resolve) => {
     const sock = net.connect({ host: ip, port });
     let settled = false;
@@ -32,7 +54,7 @@ function hostListening(ip, port) {
   });
 }
 
-function hostReadyFor(playlistPath) {
+function hostReadyPid(playlistPath) {
   const serverDir = path.join(__dirname, "..", "..", "Server");
   let active = "";
   try {
@@ -47,27 +69,25 @@ function hostReadyFor(playlistPath) {
     occupancy = JSON.parse(fs.readFileSync(path.join(serverDir, "occupancy.json"), "utf8"));
   } catch {
     // A fresh host has not published occupancy yet (only done while a human is connected).
-    return true;
+    return activeParts[0];
   }
   if (!occupancy) return false;
-  return String(occupancy.Pid) === activeParts[0] && occupancy.Accepting === true && occupancy.Ended !== true;
+  if (String(occupancy.Pid) !== activeParts[0] || occupancy.Accepting !== true || occupancy.Ended === true) return false;
+  return activeParts[0];
 }
 
-async function waitForHost(ws) {
+function hostReadyFor(playlistPath) {
+  return Boolean(hostReadyPid(playlistPath));
+}
+
+async function waitForHost() {
   const { ip, port } = hostConfig();
-  let waiting = false;
   for (let i = 0; i < 360; i++) {
     const wanted = playlists.getCurrent().path;
-    if (hostReadyFor(wanted) && (await hostListening(ip, port))) return true;
-    if (!waiting) {
-      waiting = true;
-      try {
-        ws.send(JSON.stringify({
-          payload: { totalPlayers: 1, connectedPlayers: 1, state: "Waiting" },
-          name: "StatusUpdate",
-        }));
-      } catch {}
-    }
+    const pid = hostReadyPid(wanted);
+    if (pid && (await hostListening(ip, port, pid))) return true;
+    // Stay silent while queued: sending another "Waiting" status after "Queued" makes
+    // the client raise ServiceProtocolError and abort matchmaking.
     await functions.sleep(500);
   }
   return false;
@@ -85,12 +105,9 @@ module.exports = async (ws) => {
   await functions.sleep(1000);
   Queued();
   await functions.sleep(4000);
-  if (!(await waitForHost(ws))) {
+  if (!(await waitForHost())) {
     try {
-      ws.send(JSON.stringify({
-        payload: { state: "Waiting", totalPlayers: 1, connectedPlayers: 1 },
-        name: "StatusUpdate",
-      }));
+      ws.close();
     } catch {}
     return;
   }
