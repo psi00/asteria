@@ -3935,7 +3935,7 @@ namespace SpectraBots
         Arr->Add(State);
         auto World=UWorld::GetWorld();auto GS=World?(AFortGameStateAthena*)World->GameState:nullptr;
         if(GS)GS->ForceNetUpdate();
-        if(Arr->Num()==1){char L[160];snprintf(L,sizeof(L),"roster: first bot player state registered in the game state player array\n");AppendBotLog(L);}
+        {static int Logged=0;if(Logged++<2){char L[200];snprintf(L,sizeof(L),"roster: bot player state added to the game state player array (size=%d)\n",Arr->Num());AppendBotLog(L);}}
     }
 
     inline void RemoveFailedBusBot(Bot& B)
@@ -5010,11 +5010,12 @@ namespace SpectraBots
         if (Grid < 100 || Grid > 2048 || Height < 100 || Height > 2048) return false;
         // Measured against a native Season 4 player wall: boundary on the normal axis,
         // tile center on the tangent axis. SnapOffset is a mesh offset, not the world grid origin.
-        // The piece pivot is the tile centre on both axes for ramps, so their cell snaps to a half-tile
-        // grid; walls keep the boundary/tangent split measured against a native wall. With the corner
-        // grid a ramp sat exactly half a tile off every wall (seen in game 31/12).
-        double OX = Ramp ? Grid*.5 : (fabs(sin(Rad))>.5?Grid*.5:0.);
-        double OY = Ramp ? Grid*.5 : (fabs(cos(Rad))>.5?Grid*.5:0.);
+        // Ramps snap with the same boundary/tangent split as walls. The placed actor lands exactly on
+        // the cell we ask for (BotLearnBuildSnap never sees a delta), so the half-tile error seen in
+        // game is our own cell: ramps took the corner grid while walls take the wall grid, leaving
+        // every ramp half a tile off the wall it continues. Same yaw axes, same cell.
+        double OX = fabs(sin(Rad))>.5?Grid*.5:0.;
+        double OY = fabs(cos(Rad))>.5?Grid*.5:0.;
         L.X = round((L.X - OX) / Grid) * Grid + OX;
         L.Y = round((L.Y - OY) / Grid) * Grid + OY;
         if(Ramp){
@@ -8003,6 +8004,7 @@ namespace SpectraBots
     // FortControllerComponent_EliminationFeed batch RPC. Bot deaths only update
     // the victim's DeathInfo, so bot-vs-bot eliminations never reached the human
     // client's feed. Queue the same native message the game queues for players.
+    inline UObject* BotEnsureEliminationFeed(AFortPlayerControllerAthena* PC);
     inline void QueueEliminationFeed(AFortPlayerStateAthena* Victim,AFortPlayerStateAthena* Killer)
     {
         if(!Victim)return;
@@ -8015,7 +8017,7 @@ namespace SpectraBots
             auto PS=PC?(AFortPlayerStateAthena*)PC->PlayerState:nullptr;
             if(!PC || !PS)continue;
             if(PS->HasbIsABot() && PS->bIsABot)continue;
-            UObject* Comp=FeedClass?PC->GetComponentByClass(FeedClass):nullptr;
+            UObject* Comp=BotEnsureEliminationFeed(PC);
             auto Fn=Comp?Comp->GetFunction("AddMessageToQueue"):nullptr;
             if(!Fn){
                 static int Missing=0;
@@ -8162,6 +8164,55 @@ namespace SpectraBots
         char L[128];snprintf(L,sizeof(L),"killfeed api: %d kill feed classes listed\n",Classes);AppendBotLog(L);
     }
 
+    // FortControllerComponent_EliminationFeed is the 24.30 feed: the server appends messages to its
+    // replicated EliminationFeedMessageBatch and the client HUD pushes them on
+    // OnRep_EliminationFeedMessageBatch. The component is never created on a controller in this
+    // offline host (GetComponentByClass returns null on every elimination), so no kill - bot or
+    // human - has ever reached the feed. Create it through AActor::AddComponentByClass, the call a
+    // blueprint makes, so it registers and replicates like any other controller component.
+    inline UObject* BotEnsureEliminationFeed(AFortPlayerControllerAthena* PC)
+    {
+        auto FeedClass=FindClass("FortControllerComponent_EliminationFeed");
+        if(!PC || !FeedClass)return nullptr;
+        if(auto Existing=PC->GetComponentByClass((const UClass*)FeedClass))return Existing;
+        auto Add=PC->GetFunction("AddComponentByClass");
+        if(!Add)return nullptr;
+        auto Params=Add->GetParamsNamed();
+        if(Params.Size==0 || Params.Size>1024)return nullptr;
+        std::vector<uint8> Data(Params.Size,0);
+        bool HasClass=false;
+        for(auto& P:Params.NameOffsetMap){
+            if(std::string(P.Name.c_str())=="ReturnValue" || (P.PropertyFlags&0x400) || P.Offset+P.ElementSize>Data.size())continue;
+            const std::string N=P.Name.c_str();
+            if(P.ElementSize==sizeof(void*) && N.find("Class")!=std::string::npos){memcpy(Data.data()+P.Offset,&FeedClass,sizeof(void*));HasClass=true;}
+            else if(P.ElementSize==FTransform::Size()){
+                FTransform T{};T.Rotation.X=0;T.Rotation.Y=0;T.Rotation.Z=0;T.Rotation.W=1;
+                T.Translation.X=0;T.Translation.Y=0;T.Translation.Z=0;T.Scale3D.X=1;T.Scale3D.Y=1;T.Scale3D.Z=1;
+                memcpy(Data.data()+P.Offset,&T,FTransform::Size());
+            }
+        }
+        static int Tried=0;
+        if(!HasClass){if(Tried++<2){char L[300];snprintf(L,sizeof(L),"killfeed: AddComponentByClass params unusable size=%u names=%s\n",unsigned(Params.Size),KillFeedParamNames(Params).c_str());AppendBotLog(L);}return nullptr;}
+        bool Ok=GuardedProcessEvent(PC,Add,Data.data());
+        UObject* Comp=PC->GetComponentByClass((const UClass*)FeedClass);
+        if(Tried++<2){char L[260];snprintf(L,sizeof(L),"killfeed: feed component create ok=%d pc=%p comp=%p\n",Ok?1:0,(void*)PC,(void*)Comp);AppendBotLog(L);}
+        if(Comp){
+            static bool Dumped=false;
+            if(!Dumped){
+                Dumped=true;
+                for(const UField* F=((const UClass*)FeedClass)->GetChildren();F;F=F->GetNext()){
+                    if(!(F->Class && (F->Class->GetCastFlags()&0x80000)))continue;
+                    auto Fn=(UFunction*)F;
+                    auto FP=Fn->GetParamsNamed();
+                    if(FP.Size>4096)continue;
+                    std::string Line="killfeed: feed fn "+std::string(Fn->GetName().ToString().c_str())+" ("+KillFeedParamNames(FP)+")\n";
+                    AppendBotLog(Line.c_str());
+                }
+            }
+        }
+        return Comp;
+    }
+
     inline void PublishKillFeed(AFortPlayerStateAthena* Victim,AFortPlayerStateAthena* Killer,
                                 AFortPlayerPawnAthena* KillerPawn,AActor* Causer,bool bDBNO,
                                 int CauseValue,FVector Where,float Distance)
@@ -8305,7 +8356,7 @@ namespace SpectraBots
             // Then queue the native feed message for builds whose feed is component-driven; the
             // component lookup returns null on 24.30 (see the report line), so this is belt and braces
             // next to the replicated DeathInfo.
-            if(!(Killer && HumanControllerFor(Killer)))QueueEliminationFeed(Victim,Killer);
+            QueueEliminationFeed(Victim,Killer); // human kills too: nothing else writes the feed on this host
             ReportEliminationFeed(Victim);
         }
         if (Victim->HasPlace()) { Victim->Place = GS->PlayersLeft; Victim->OnRep_Place(); }
